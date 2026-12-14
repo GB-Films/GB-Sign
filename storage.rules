@@ -26,7 +26,7 @@ service firebase.storage {
 
     match /projects/{projectId}/documents/{docId}/{fileName} {
       allow read: if isProjectUser(projectId) || isSigner(projectId, docId);
-      allow write: if isProjectUser(projectId)
+      allow write: if isProjectUser(projectId) && !docId.matches('copy_[a-f0-9]{64}')
         && !document(projectId, docId).data.get('portalManaged', false)
         && !document(projectId, docId).data.get('signatureLocked', false)
         && request.resource.size < 50 * 1024 * 1024

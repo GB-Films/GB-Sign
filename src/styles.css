@@ -2931,3 +2931,33 @@ small {
     transition-duration: .01ms !important;
   }
 }
+/* Preparación y revisión de contratos */
+.pdfPageList { overflow-x: auto; touch-action: pan-x pan-y pinch-zoom; }
+.pdfPageList .docPage { width: calc(min(100%, 920px) * var(--zoom, 1)); max-width:none; justify-self:start; }
+.pdfZoom, .pdfScrollMeta label { display:flex; align-items:center; gap:6px }
+.pdfScrollMeta { flex-wrap:wrap; gap:4px }
+.pdfZoom button, .pdfScrollMeta select, .reviewList button {
+  background:white; border:1px solid var(--line); border-radius:8px; min-width:36px; min-height:36px;
+  padding:4px 8px; color:var(--ink); cursor:pointer;
+}
+.pdfScrollMeta select {width:auto}
+.reviewList { display:grid; gap:6px; max-height:210px; overflow:auto }
+.reviewList button {display:flex; text-align:left; justify-content:space-between; gap:8px; overflow-wrap:anywhere;}
+.reviewList button:hover, .pdfZoom button:hover { background:#f0f7df }
+.signatureRect.draft { min-width:0; min-height:0 }
+.signatureRect.dataRect { align-items:center; padding:0; background:#edf6ff; border:1px dashed #356fa1; color:#143d62; animation:none }
+.dataValue { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:clamp(8px,1vw,14px); }
+.signatureRect.active .signatureHintChip {color:#143f23; background:#c8f7bd}
+.signatureDesigner .designerToolbar {display:flex; align-items:end; flex-wrap:wrap; gap:10px}
+.signatureDesigner .designerToolbar label {flex:1; min-width:min(175px,100%)}
+.signatureDesigner .fieldStatus {display:grid; gap:10px;overflow-wrap:anywhere;}
+.signatureDesigner .fieldStatusItem {display:flex;flex-wrap:wrap;gap:6px}
+.signingConfirmation .check {align-items:flex-start}
+@media(max-width:680px){
+  .signingRoom .signingLayout {display:flex; flex-direction:column}
+  .signingRoom .signingDocument,.signingRoom .signingDetails {width:100%; min-width:0}
+  .signingRoom .signingDocument .pdfPageList,.signatureDesigner .pdfPageList {height:58dvh;padding:5px}
+  .pdfScrollMeta {padding:4px}
+  .signingRoom input:not([type="checkbox"]) {font-size:16px}
+  .signatureHintChip {font-size:8px; padding:4px}
+}
