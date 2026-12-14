@@ -629,8 +629,14 @@ function TemplateRow({project,docu}) {
     setBusy(true);
     setNotice('');
     try {
-      const call = httpsCallable(functions,'prepareTemplateCopies',{timeout:310000});
-      const {data} = await call({projectId:project.id,templateId:docu.id,sha256:docu.sha256,layoutKey:layoutKey(docu.signatureFields),recipients});
+      const call = httpsCallable(functions,'generateDocumentArtifacts',{timeout:125000});
+      const data = {created:[],existing:[],failed:[]};
+      for (let i=0;i<recipients.length;i+=10) {
+        setNotice('Preparando copias · '+i+' de '+recipients.length);
+        const result = await call({action:'prepareTemplateCopies',projectId:project.id,templateId:docu.id,
+          sha256:docu.sha256,layoutKey:layoutKey(docu.signatureFields),recipients:recipients.slice(i,i+10)});
+        for(const key of Object.keys(data)) data[key].push(...result.data[key]);
+      }
       setNotice('Nuevas copias: '+data.created.length+' · Ya existían: '+data.existing.length+
         (data.failed.length?' · Reintentá los '+data.failed.length+' correos pendientes.':' · Todo listo. Compartí los enlaces desde cada copia.'));
       setText(data.failed.join('\n'));
@@ -1558,7 +1564,7 @@ function SignatureFieldNavigator({ fields = [], activeFieldId }) {
     setTargetIndex((nextIndex + 1) % ordered.length);
   }
   return <div className="signatureFieldNavigator">
-    <button type="button" onClick={jump}><span className="navArrow">{direction}</span><strong>{label}</strong><small>{ordered.length} pendientes</small></button>
+    <button type="button" onClick={jump}><span className="navArrow">{direction}</span><strong>{label}</strong><small>{ordered.length===1?'Última firma':ordered.length+' pendientes'}</small></button>
   </div>;
 }
 

@@ -17,7 +17,7 @@ const project='demo-gb-sign-access'
 assert.equal(process.env.GCLOUD_PROJECT,project)
 const bucketName=process.env.FIREBASE_STORAGE_BUCKET=project+'.appspot.com'
 const env=await initializeTestEnvironment({projectId:project})
-const {prepareTemplateCopies,signDocument,deleteDocument}=await import('../functions/index.js')
+const {generateDocumentArtifacts,signDocument,deleteDocument}=await import('../functions/index.js')
 const db=getFirestore(), bucket=getStorage().bucket(bucketName)
 const email=n=>n+'@example.test'
 const caller=(n,data)=>({auth:{uid:n,token:{email:email(n),email_verified:true,firebase:{sign_in_provider:'google.com'}}},data})
@@ -39,7 +39,7 @@ const hash=b=>createHash('sha256').update(Buffer.from(b)).digest('hex')
 const sha256=hash(bytes)
 const storagePath=t.path+'/blank.pdf'
 const payload={projectId,templateId,layoutKey:layoutKey(fields),sha256,recipients:[email('ana'),' ANA@example.test ',email('bea')]}
-const batch=(data=payload,user='owner')=>prepareTemplateCopies.run(caller(user,data))
+const batch=(data=payload,user='owner')=>generateDocumentArtifacts.run(caller(user,{...data,action:'prepareTemplateCopies'}))
 const expectCode=code=>e=>e.code===code
 const readPage=(p,i)=>{
   const page=p.getPage(i),streams=page.node.Contents()

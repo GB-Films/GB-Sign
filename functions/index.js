@@ -27,13 +27,6 @@ const goatSessionServiceAccount=defineString('SIGN_GOAT_BRIDGE_SERVICE_ACCOUNT',
 export const exchangeGoatSession = onCall({ timeoutSeconds: 30, maxInstances: 3, serviceAccount:goatSessionServiceAccount }, goatSessionHandler);
 
 
-export const prepareTemplateCopies = onCall({ timeoutSeconds: 300, memory: '1GiB' }, request => {
-  const auth = requireAuth(request);
-  const data = request.data || {};
-  return prepareCopies({ db, bucket, sha256, signatureRequestId, auth, data,
-    projectId: cleanId(data.projectId,'projectId'), templateId: cleanId(data.templateId,'templateId') });
-});
-
 export const signDocument = onCall({ timeoutSeconds: 120, memory: '1GiB' }, async (request) => {
   const auth = requireAuth(request);
   const data = request.data || {};
@@ -206,6 +199,12 @@ export const generateDocumentArtifacts = onCall({ timeoutSeconds: 120, memory: '
   const auth = requireAuth(request);
   const data = request.data || {};
   const projectId = cleanId(data.projectId, 'projectId');
+  // Prepare private originals through the existing authenticated document service.
+  // Membership is checked again inside each recipient transaction.
+  if (data.action === 'prepareTemplateCopies') {
+    return prepareCopies({ db, bucket, sha256, signatureRequestId, auth, data,
+      projectId, templateId: cleanId(data.templateId, 'templateId') });
+  }
   const docId = cleanId(data.docId, 'docId');
   await assertCanGenerate(auth, projectId, docId);
   const artifacts = await generateArtifacts(projectId, docId, {
