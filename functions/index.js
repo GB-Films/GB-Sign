@@ -1,3 +1,5 @@
+import { checkPages, checkLayout, extended, isStamp, layoutKey, reviewFields, printable } from './layout.js';
+import { prepareCopies } from './templates.js';
 import { signingConsent, signingIdentityProvider } from './signingPolicy.js';
 import { goatSessionHandler } from './goatPortalSession.js';
 import { initializeApp } from 'firebase-admin/app';
@@ -55,8 +57,26 @@ export const signDocument = onCall({ timeoutSeconds: 120, memory: '1GiB' }, asyn
   if(typeof original.storagePath!=='string'||!original.storagePath.startsWith(`projects/${projectId}/documents/${docId}/`))throw new HttpsError('failed-precondition','El original no pertenece a este documento.');
   const [originalBytes]=await bucket.file(original.storagePath).download();
   if(!original.sha256 || sha256(originalBytes)!==original.sha256) throw new HttpsError('failed-precondition','El original cambió. No se registra la firma.');
-  try { await PDFDocument.load(originalBytes, {ignoreEncryption:false}); }
+  let pdf;
+  try { pdf = await PDFDocument.load(originalBytes, {ignoreEncryption:false}); }
   catch { throw new HttpsError('failed-precondition','Para firmar necesitamos el original en PDF, sin contraseña.'); }
+  const layout = original.signatureFields || [];
+  const own = layout.filter(f => normalizeEmail(f.signerEmail) === auth.email);
+  let reviewed = {};
+  if (data.layoutKey !== undefined && data.layoutKey !== layoutKey(own))
+    throw new HttpsError('failed-precondition','Cambiaron tus campos. Volvé a revisar el documento.');
+  if (extended(own)) {
+    try {
+      checkLayout(layout, original.signerEmails, pdf.getPageCount());
+      checkPages(pdf, layout);
+      if (data.documentSha256 !== original.sha256 || !/^\d{6,12}$/.test(data.dni) || !printable(typedName))
+        throw Error('Revisá el original, el nombre y el DNI.');
+      reviewed = reviewFields(own, data, dni);
+      const fonts = await loadPdfFonts(pdf);
+      drawCompletedFields(pdf, fonts, reviewed.completedFields);
+      if (signatureType === 'drawn') await pdf.embedPng(dataUrlToBuffer(signatureImage));
+    } catch (err) { throw new HttpsError('invalid-argument', err.message); }
+  }
   const signedAt = new Date();
 
   await db.runTransaction(async (tx) => {
@@ -82,10 +102,14 @@ export const signDocument = onCall({ timeoutSeconds: 120, memory: '1GiB' }, asyn
     if (normalizeEmail(req.signerEmail || '') !== auth.email || req.projectId !== projectId || req.docId !== docId) {
       throw new HttpsError('permission-denied', 'La solicitud de firma no corresponde a este documento o firmante.');
     }
-    if (req.status === 'signed') throw new HttpsError('already-exists', 'Esta solicitud ya tiene una firma.');
+    if (docu.isTemplate || layoutKey(docu.signatureFields || []) !== layoutKey(layout) ||
+        (extended(own) && (layoutKey(req.signatureFields || []) !== layoutKey(own) || req.sha256 !== docu.sha256 ||
+          req.storagePath !== docu.storagePath || requestId !== signatureRequestId(projectId, docId, auth.email))))
+      throw new HttpsError('failed-precondition','La solicitud cambió. Volvé a revisar el documento.');
+    if (req.status === 'signed' || (docu.signatureStatus || []).some(s => s.email === auth.email && s.status === 'signed')) throw new HttpsError('already-exists', 'Esta solicitud ya tiene una firma.');
 
     const field = (docu.signatureFields || []).find((f) => String(f.id || '') === fieldId && normalizeEmail(f.signerEmail || '') === auth.email);
-    if (!field) throw new HttpsError('permission-denied', 'El campo de firma no corresponde a este firmante.');
+    if (!field || !isStamp(field)) throw new HttpsError('permission-denied', 'El campo de firma no corresponde a este firmante.');
 
     const existingPublicStatus = Array.isArray(docu.signatureStatus) ? docu.signatureStatus : [];
     const byEmail = new Map(existingPublicStatus.map((item) => [normalizeEmail(item.email || item.signerEmail || ''), item]));
@@ -120,12 +144,14 @@ export const signDocument = onCall({ timeoutSeconds: 120, memory: '1GiB' }, asyn
       documentSha256: docu.sha256 || '',
       fieldId,
       signatureField: field,
+      ...reviewed,
+      ...(extended(own) ? { reviewSha256:sha256(JSON.stringify([docu.sha256,layoutKey(own),reviewed.completedFields.map(f=>f.value)])) } : {}),
       signatureType,
       signatureImage: signatureType === 'drawn' ? signatureImage : '',
       typedName: signatureType === 'typed' ? typedName : '',
       renderedSignature: signatureType === 'typed' ? typedName : signatureImage,
       consentElectronicSignature: true,
-      intentAction: 'El firmante abrió el documento, presionó su campo de firma asignado, declaró su DNI, aceptó el consentimiento y confirmó la firma electrónica.',
+      intentAction: extended(own) ? 'Confirmó los datos y la aplicación de su firma en los ' + reviewed.signatureFields.length + ' recuadros revisados.' : 'El firmante abrió el documento, presionó su campo de firma asignado, declaró su DNI, aceptó el consentimiento y confirmó la firma electrónica.',
       acceptedText,
       authProvider: auth.provider,
       authUid: auth.uid,
@@ -173,6 +199,12 @@ export const generateDocumentArtifacts = onCall({ timeoutSeconds: 120, memory: '
   const auth = requireAuth(request);
   const data = request.data || {};
   const projectId = cleanId(data.projectId, 'projectId');
+  // Prepare private originals through the existing authenticated document service.
+  // Membership is checked again inside each recipient transaction.
+  if (data.action === 'prepareTemplateCopies') {
+    return prepareCopies({ db, bucket, sha256, signatureRequestId, auth, data,
+      projectId, templateId: cleanId(data.templateId, 'templateId') });
+  }
   const docId = cleanId(data.docId, 'docId');
   await assertCanGenerate(auth, projectId, docId);
   const artifacts = await generateArtifacts(projectId, docId, {
@@ -364,8 +396,14 @@ async function deleteDocumentCascade(projectId, docId, options = {}) {
   if (!docSnap.exists) throw new HttpsError('not-found', 'El documento no existe.');
   if(docSnap.data().portalManaged || docSnap.data().signatureLocked) throw new HttpsError('failed-precondition','La declaración se conserva desde GOAT y no puede eliminarse.');
 
-  const signaturesSnap = await docRef.collection('signatures').get();
-  await deleteRefsInChunks(signaturesSnap.docs.map((d) => d.ref));
+  await db.runTransaction(async tx => {
+    const current = await tx.get(docRef);
+    const history = await tx.get(docRef.collection('signatures').limit(1));
+    if (!history.empty || current.data()?.signatureLocked || current.data()?.portalManaged)
+      throw new HttpsError('failed-precondition','Se conserva el documento con firmas.');
+    tx.update(docRef, {status:'cancelled',signatureLocked:true});
+  });
+
 
   const requestsSnap = await db.collection('signatureRequests')
     .where('projectId', '==', projectId)
@@ -377,7 +415,7 @@ async function deleteDocumentCascade(projectId, docId, options = {}) {
   await deleteStoragePrefix(`projects/${projectId}/artifacts/${docId}/`);
   await docRef.delete();
 
-  return { deletedSignatures: signaturesSnap.size, deletedRequests: requestsSnap.size };
+  return { deletedSignatures: 0, deletedRequests: requestsSnap.size };
 }
 
 async function deleteRefsInChunks(refs) {
@@ -397,6 +435,16 @@ async function deleteStoragePrefix(prefix) {
   }
 }
 
+function drawCompletedFields(pdf, fonts, fields) {
+  for (const f of fields) {
+    const page = pdf.getPage(f.page - 1);
+    const {width,height} = page.getSize();
+    const size = Math.min(12, height*f.h*.72, (width*f.w-4)/fonts.regular.widthOfTextAtSize(f.value,1));
+    if (size < 6) throw Error('El texto de ' + f.label + ' no entra en la página ' + f.page + '. Acortalo o pedí un campo más ancho.');
+    page.drawText(f.value, {font:fonts.regular, size, x:width*f.x+2, y:height*(1-f.y-f.h/2)-size*.33});
+  }
+}
+
 async function buildSignedPdf({ originalBytes, project, docu, signatures, originalSha256, context }) {
   const pdfDoc = await PDFDocument.load(originalBytes, { ignoreEncryption: false });
   const fonts = await loadPdfFonts(pdfDoc);
@@ -408,11 +456,13 @@ async function buildSignedPdf({ originalBytes, project, docu, signatures, origin
   pdfDoc.setModificationDate(new Date());
 
   for (const sig of signatures) {
-    const field = sig.signatureField || (docu.signatureFields || []).find((f) => f.id === sig.fieldId || normalizeEmail(f.signerEmail) === normalizeEmail(sig.email));
-    if (!field) continue;
-    const pageIndex = Math.max(0, Math.min(pdfDoc.getPageCount() - 1, Number(field.page || 1) - 1));
-    const page = pdfDoc.getPage(pageIndex);
-    await drawSignatureStamp(pdfDoc, page, field, sig, fonts);
+    // Historical signatures authorize only the original, singular field.
+    const legacy = sig.signatureField || (docu.signatureFields || []).find(f => f.id === sig.fieldId || normalizeEmail(f.signerEmail) === normalizeEmail(sig.email));
+    for (const field of sig.signatureFields || (legacy ? [legacy] : [])) {
+      const pageIndex = Math.max(0, Math.min(pdfDoc.getPageCount() - 1, Number(field.page || 1) - 1));
+      await drawSignatureStamp(pdfDoc, pdfDoc.getPage(pageIndex), field, sig, fonts);
+    }
+    drawCompletedFields(pdfDoc, fonts, sig.completedFields || []);
   }
 
   await appendEvidencePages(pdfDoc, { project, docu, signatures, originalSha256, signedPdfSha256: '', fonts, context, includeLegalNote: true });
@@ -444,14 +494,14 @@ async function drawSignatureStamp(pdfDoc, page, field, sig, fonts) {
   const { width, height } = page.getSize();
   const fieldW = Math.max(1, Number(field.w || 0.28) * width);
   const fieldH = Math.max(1, Number(field.h || 0.075) * height);
-  const boxW = Math.min(width - 24, Math.max(MIN_SIGNATURE_BOX_W_PT, Math.min(fieldW, MAX_SIGNATURE_BOX_W_PT)));
-  const boxH = Math.min(height - 24, Math.max(MIN_SIGNATURE_BOX_H_PT, Math.min(fieldH, MAX_SIGNATURE_BOX_H_PT)));
+  const boxW = (sig.signatureFields || field.kind === 'signature') ? fieldW : Math.min(width - 24, Math.max(MIN_SIGNATURE_BOX_W_PT, Math.min(fieldW, MAX_SIGNATURE_BOX_W_PT)));
+  const boxH = (sig.signatureFields || field.kind === 'signature') ? fieldH : Math.min(height - 24, Math.max(MIN_SIGNATURE_BOX_H_PT, Math.min(fieldH, MAX_SIGNATURE_BOX_H_PT)));
   const fieldX = Number(field.x || 0) * width;
   const fieldY = height - (Number(field.y || 0) * height) - fieldH;
   const rawX = fieldX + Math.max(0, (fieldW - boxW) / 2);
   const rawY = fieldY + Math.max(0, (fieldH - boxH) / 2);
-  const x = Math.max(12, Math.min(width - boxW - 12, rawX));
-  const y = Math.max(12, Math.min(height - boxH - 12, rawY));
+  const x = (sig.signatureFields || field.kind === 'signature') ? rawX : Math.max(12, Math.min(width - boxW - 12, rawX));
+  const y = (sig.signatureFields || field.kind === 'signature') ? rawY : Math.max(12, Math.min(height - boxH - 12, rawY));
   const pad = Math.max(3, Math.min(6, boxH * 0.075));
   const canShowMeta = true;
   const metaH = canShowMeta ? Math.min(23, Math.max(14, boxH * 0.25)) : 0;
@@ -486,6 +536,7 @@ async function drawSignatureStamp(pdfDoc, page, field, sig, fonts) {
 }
 
 function drawFittedText(page, text, font, x, y, maxWidth, maxSize, minSize = 4) {
+  text = Array.from(String(text||'')).map(c=>printable(c)?c:'?').join('');
   const size = fitTextSize(font, text, maxWidth, maxSize, minSize);
   const clean = truncateToWidth(font, text, maxWidth, size);
   page.drawText(clean, { x, y, size, font, color: rgb(0.06, 0.06, 0.06), maxWidth });
@@ -512,11 +563,12 @@ async function appendEvidencePages(pdfDoc, { project, docu, signatures, original
 
   const newPage = () => { page = pdfDoc.addPage([595.28, 841.89]); y = 792; };
   const ensure = (needed = 80) => { if (y < margin + needed) newPage(); };
+  const printablePdf = value => [...String(value)].map(char=>printable(char)?char:'?').join('');
   const text = (value, opts = {}) => {
     const size = opts.size || 10;
     const font = opts.bold ? fonts.bold : opts.italic ? fonts.italic : fonts.regular;
     const color = opts.color || rgb(0.08, 0.08, 0.08);
-    const lines = wrapText(String(value ?? ''), opts.maxChars || 92);
+    const lines = wrapText(printablePdf(value ?? ''), opts.maxChars || 92);
     for (const line of lines) {
       ensure(size + 6);
       page.drawText(line, { x: opts.x || margin, y, size, font, color, maxWidth: 510 });
@@ -526,8 +578,9 @@ async function appendEvidencePages(pdfDoc, { project, docu, signatures, original
   const row = (label, value) => {
     ensure(28);
     page.drawText(label, { x: margin, y, size: 9, font: fonts.bold, color: rgb(0.16, 0.16, 0.16), maxWidth: 135 });
-    const lines = wrapText(String(value ?? '-'), 74);
+    const lines = wrapText(printablePdf(value ?? '-'), 74);
     for (const line of lines) {
+      ensure(16);
       page.drawText(line, { x: margin + 145, y, size: 9, font: fonts.regular, color: rgb(0.08, 0.08, 0.08), maxWidth: 365 });
       y -= 13;
     }
@@ -572,11 +625,16 @@ async function appendEvidencePages(pdfDoc, { project, docu, signatures, original
     row('Fecha y hora servidor', signedAtText(sig));
     row('Tipo de firma', sig.signatureType === 'drawn' ? 'Firma dibujada con mouse/touch' : 'Firma cursiva generada con nombre');
     row('Hash firmado', sig.documentSha256 || docu.sha256 || '-');
-    row('Campo visual', sig.fieldId || sig.signatureField?.id || '-');
+    if (sig.reviewSha256) {
+      row('Hash de revisión', sig.reviewSha256);
+      for (const f of [...sig.signatureFields,...sig.completedFields])
+        row('Página ' + f.page + ' · ' + (isStamp(f) ? 'Firma' : 'Dato'),
+          (isStamp(f) ? f.id : f.label + ' · ' + f.value) + ' (' + [f.x,f.y,f.w,f.h].join(', ') + ')');
+    } else row('Campo visual', sig.fieldId || sig.signatureField?.id || '-');
     row('IP registrada', sig.ipAddress || '-');
     row('User agent', sig.userAgent || sig.clientEvidence?.userAgent || '-');
     row('Acción de intención', sig.intentAction || '-');
-    row('Texto aceptado', sig.acceptedText || ACCEPTANCE_TEXT);
+    row('Texto aceptado', sig.acceptedText || 'Consentimiento registrado en evidencia histórica');
 
     ensure(82);
     page.drawText('Representación visual de la firma:', { x: margin, y, size: 9, font: fonts.bold, color: rgb(0.12, 0.12, 0.12) });
@@ -591,7 +649,7 @@ async function appendEvidencePages(pdfDoc, { project, docu, signatures, original
         page.drawText('Firma dibujada registrada', { x: margin + 10, y: y + 23, size: 12, font: fonts.italic });
       }
     } else {
-      page.drawText(sig.typedName || sig.displayName || sig.email || 'Firma', { x: margin + 10, y: y + 22, size: 21, font: fonts.italic, color: rgb(0.04, 0.04, 0.04), maxWidth: 200 });
+      drawFittedText(page, printablePdf(sig.typedName || sig.displayName || sig.email || 'Firma'), fonts.italic,margin+10,y+22,200,21,5);
     }
     y -= 22;
   }

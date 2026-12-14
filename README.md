@@ -1,5 +1,31 @@
 # GB Sign
 
+## Preparar documentos con campos y varias firmas
+
+En un proyecto nativo de GB Sign abrí **Nuevo documento** y elegí un PDF sin contraseña. Para aplicar recuadros usá páginas sin giro ni recorte.
+
+- **Un documento compartido** permite marcar varias firmas para una misma persona y asignar otros campos a distintos firmantes. Los firmantes ven el mismo contrato final y sus datos. Si dejás los correos vacíos, se guarda el PDF sin pedir firmas.
+- **Plantilla para copias privadas** guarda el PDF en blanco con las ubicaciones. Usá **Crear copias**, verificá los destinatarios y confirmá. Cada destinatario tiene un documento con una solicitud propia. El equipo interno conserva el acceso del proyecto. La plantilla se puede reutilizar con otros correos.
+
+En el editor elegí quién completa el campo y su tipo. Pulsá **Colocar campo** y arrastrá en la página. Se puede repetir el DNI y colocar varias firmas por página. Los datos son obligatorios, de una línea y hasta 120 caracteres. Si un valor no entra, ajustá el texto o solicitá una copia con más espacio. Cada firmante toca sus recuadros, completa sus datos y revisa la vista previa antes de confirmar. Una sola acción estampa su firma en todas las ubicaciones revisadas. La evidencia conserva los campos y el hash de revisión. Las firmas anteriores conservan su alcance original.
+
+El lote admite hasta 50 correos por vez. Se conserva una copia por plantilla y correo normalizado. Si se corta la operación, usá la misma plantilla y lista. Las solicitudes aparecen en GB Sign y se pueden compartir sus enlaces individuales. El proceso no envía correos. Para otra contratación de la misma persona usá una nueva plantilla.
+
+En **Mi proveedor** de GOAT las solicitudes complejas abren GB Sign en otra pestaña con la cuenta asignada. Al regresar usá **Volver y actualizar Documentos**. Los contratos preparados directamente en GOAT, los recibos y las declaraciones mantienen su flujo simple.
+
+### Verificación local con datos ficticios
+
+Usar Node 22 actualizado y Java 21. Después de instalar dependencias en la raíz y en functions, ejecutar
+
+```sh
+npm test --prefix functions
+node tests/signing.ui.mjs
+firebase emulators:exec --project demo-gb-sign-access --only firestore,storage "node tests/signatureAccess.emulator.mjs && node tests/templates.emulator.mjs"
+npm run build
+```
+
+La activación requiere coordinar las reglas que reservan las copias privadas, las funciones de GB Sign y las dos interfaces. El preparador de lotes valida la pertenencia al proyecto, lee la plantilla una vez por invocación y crea las solicitudes por transacción individual. Un fallo después de subir una copia y antes de guardar su solicitud puede dejar un archivo privado sin asignar. El reintento verifica el hash y completa la operación. El PDF original no se reemplaza.
+
 La integración de esta rama con el portal de proveedores GOAT y las declaraciones administradas por servidor, con acceso exclusivamente por Google, se describe en [docs/goat-provider-portal.md](docs/goat-provider-portal.md). Su activación requiere configuración coordinada de ambos backends.
 
 App web de firma electrónica para **GB Films / Gran Berta**, publicada en **GitHub Pages** y usando **Firebase** como backend.

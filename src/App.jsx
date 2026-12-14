@@ -1,3 +1,4 @@
+import { checkPages, SLOT, isStamp, extended, validEmail, checkLayout, layoutKey, reviewFields } from '../functions/layout.js';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import QRCode from 'qrcode';
 import {
@@ -5,7 +6,7 @@ import {
   serverTimestamp, setDoc, updateDoc, where, writeBatch
 } from 'firebase/firestore';
 import { httpsCallable } from 'firebase/functions';
-import { getBlob, getDownloadURL, ref, uploadBytes } from 'firebase/storage';
+import { getBlob, ref, uploadBytes } from 'firebase/storage';
 import { onAuthStateChanged, signInWithPopup, signOut, sendEmailVerification } from 'firebase/auth';
 import {
   ArrowRight, CheckCircle2, ChevronDown, ClipboardCopy, Download, ExternalLink,
@@ -13,7 +14,7 @@ import {
   LockKeyhole, LogOut, Mail, Menu, PenLine, Plus, QrCode, Settings,
   ShieldCheck, Smartphone, Trash2, Upload, UserCircle, Users, X
 } from 'lucide-react';
-import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
+import { PDFDocument } from 'pdf-lib';
 import { auth, db, provider, storage, functions } from './firebase';
 import { Badge, Button, Card, Empty, Field } from './components.jsx';
 import {
@@ -176,18 +177,31 @@ export default function App() {
   }, [requestAccount]);
 
   useEffect(() => {
-    if (!selectedProjectId) { setDocuments([]); return; }
+    setDocuments([]);
+    if (!selectedProjectId || !requestAccount) { setDocuments([]); return; }
     const q = query(collection(db, 'projects', selectedProjectId, 'documents'), orderBy('createdAt', 'desc'));
     return onSnapshot(q, (snap) => setDocuments(snap.docs.map((d) => ({ id: d.id, projectId: selectedProjectId, ...d.data() }))),
       (err) => console.warn('No se pudieron cargar documentos:', err.message));
-  }, [selectedProjectId]);
+  }, [selectedProjectId,requestAccount]);
 
+  // A batch adds documents gradually. Keep subscriptions for unchanged documents.
+  const subscriptions = useRef(new Map());
   useEffect(() => {
-    const unsubs = documents.map((d) => onSnapshot(collection(db, 'projects', d.projectId, 'documents', d.id, 'signatures'), (snap) => {
-      setSignaturesByDoc((prev) => ({ ...prev, [d.id]: snap.docs.map((x) => ({ id: x.id, ...x.data() })) }));
-    }, (err) => console.warn('No se pudieron cargar firmas:', err.message)));
-    return () => unsubs.forEach((u) => u());
-  }, [documents]);
+    const cache = subscriptions.current;
+    setSignaturesByDoc({});
+    return () => { cache.forEach(stop=>stop());cache.clear() };
+  },[requestAccount,selectedProjectId]);
+  useEffect(() => {
+    const wanted = new Set(documents.filter(d=>d.projectId===selectedProjectId && !d.isTemplate &&
+      (!d.templateId || d.signatureLocked)).map(d=>d.id));
+    const cache = subscriptions.current;
+    for(const [id,stop] of cache) if(!wanted.has(id)){stop();cache.delete(id)}
+    for(const id of wanted) if(!cache.has(id)){
+      cache.set(id,onSnapshot(collection(db,'projects',selectedProjectId,'documents',id,'signatures'),snap=>{
+        setSignaturesByDoc(prev=>({...prev,[id]:snap.docs.map(x=>({id:x.id,...x.data()}))}));
+      },err=>console.warn('No se pudieron cargar firmas:',err.message)));
+    }
+  },[documents,selectedProjectId]);
 
   useEffect(() => {
     if (projects.length && !projects.some((project) => project.id === selectedProjectId)) {
@@ -273,7 +287,7 @@ export default function App() {
             <section className="statsGrid" aria-label="Resumen de actividad">
               <StatCard label={canManageApp ? 'Proyectos visibles' : 'Proyectos'} value={projects.length} detail={canManageApp ? 'Acceso administrativo total' : 'Propios y compartidos'} icon={<FolderKanban size={19}/>}/>
               <StatCard label="Solicitudes asignadas" value={pending.length} detail="Documentos vinculados a tu mail" icon={<FileSignature size={19}/>}/>
-              <StatCard label="Completados en proyecto" value={`${completedDocuments}/${documents.length}`} detail={selectedProject?.name || 'Seleccioná un proyecto'} icon={<CheckCircle2 size={19}/>}/>
+              <StatCard label="Completados en proyecto" value={`${completedDocuments}/${documents.filter(d=>d.signerEmails?.length).length}`} detail={selectedProject?.name || 'Seleccioná un proyecto'} icon={<CheckCircle2 size={19}/>}/>
             </section>
 
             <section className="dashboardGrid">
@@ -303,7 +317,7 @@ export default function App() {
               {canManageApp && <CreateProject onCreated={(id) => { setSelectedProjectId(id); }}/>}
               <ProjectList projects={projects} selectedProjectId={selectedProjectId} onSelect={setSelectedProjectId}/>
             </Card>
-            {selectedProject && <ProjectPanel project={selectedProject} documents={documents} signaturesByDoc={signaturesByDoc} user={user} isAdmin={isAdmin} onProjectDeleted={() => setSelectedProjectId('')}/>}
+            {selectedProject && <ProjectPanel key={selectedProject.id} project={selectedProject} documents={documents} signaturesByDoc={signaturesByDoc} user={user} isAdmin={isAdmin} onProjectDeleted={() => setSelectedProjectId('')}/>}
           </>}
 
           {(activeView === 'signatures' || isSignerOnly) && <>
@@ -459,6 +473,7 @@ function ProjectPanel({ project, documents, signaturesByDoc, user, isAdmin, onPr
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [uploadOpen, setUploadOpen] = useState(false);
   const [deletingProject, setDeletingProject] = useState(false);
+  const contracts = documents.filter(d=>d.signerEmails?.length).length;
   const completeCount = documents.filter((item) => statusFor(item, signaturesByDoc[item.id] || []) === 'Completo').length;
 
   async function deleteProject() {
@@ -480,7 +495,7 @@ function ProjectPanel({ project, documents, signaturesByDoc, user, isAdmin, onPr
 
   return <section className="project">
     <div className="projectOverview">
-      <div className="projectIdentity"><span className="projectHeroIcon"><FolderKanban size={23}/></span><div><span className="eyebrow">Proyecto activo</span><h2>{project.name}</h2><p>{project.client || 'Proyecto interno'} · {documents.length} {documents.length === 1 ? 'documento' : 'documentos'} · {completeCount} completos</p></div></div>
+      <div className="projectIdentity"><span className="projectHeroIcon"><FolderKanban size={23}/></span><div><span className="eyebrow">Proyecto activo</span><h2>{project.name}</h2><p>{project.client || 'Proyecto interno'} · {contracts} {contracts===1?'contrato':'contratos'} · {completeCount} completos</p></div></div>
       <div className="actions">
         <Button type="button" onClick={() => setUploadOpen((value) => !value)}><Plus size={16}/>{uploadOpen ? 'Cerrar carga' : 'Nuevo documento'}</Button>
         <Button variant="ghost" type="button" onClick={() => setSettingsOpen((value) => !value)}><Settings size={16}/> Configuración</Button>
@@ -494,9 +509,9 @@ function ProjectPanel({ project, documents, signaturesByDoc, user, isAdmin, onPr
     </Card>}
 
     {uploadOpen && <Card className="uploadCard"><div className="cardHead"><div><span className="eyebrow">Nueva solicitud</span><h3>Cargar documento</h3><p className="muted">Definí los firmantes y marcá el lugar exacto de cada firma.</p></div><Upload size={22}/></div><UploadDocument project={project}/></Card>}
-    <Card className="documentsCard"><div className="cardHead"><div><span className="eyebrow">Archivo del proyecto</span><h3>Documentos</h3></div><Badge tone={completeCount === documents.length && documents.length ? 'good' : 'neutral'}>{completeCount}/{documents.length} completos</Badge></div><div className="table">
+    <Card className="documentsCard"><div className="cardHead"><div><span className="eyebrow">Archivo del proyecto</span><h3>Documentos</h3></div><Badge tone={completeCount === contracts && contracts ? 'good' : 'neutral'}>{completeCount}/{contracts} completos</Badge></div><div className="table">
       <div className="tr th"><span>Documento</span><span>Firmantes externos</span><span>Estado</span><span>Acciones</span></div>
-      {documents.map((d) => <DocumentRow key={d.id} project={project} docu={d} signatures={signaturesByDoc[d.id] || []} isAdmin={isAdmin}/>) }
+      {[...documents.filter(d=>d.isTemplate), ...documents.filter(d=>!d.isTemplate)].map((d) => d.isTemplate ? <TemplateRow key={d.id} project={project} docu={d}/> : <DocumentRow key={d.id} project={project} docu={d} signatures={signaturesByDoc[d.id] || []} isAdmin={isAdmin}/>) }
     </div>{!documents.length && <Empty title="Este proyecto todavía está vacío">Usá “Nuevo documento” para cargar el contrato y solicitar las firmas.</Empty>}</Card>
   </section>;
 }
@@ -539,7 +554,8 @@ function UploadDocument({ project }) {
   const [file, setFile] = useState(null);
   const [signatureFields, setSignatureFields] = useState([]);
   const [busy, setBusy] = useState(false);
-  const signerEmails = useMemo(() => parseEmails(emails), [emails]);
+  const [isTemplate,setTemplate] = useState(false);
+  const signerEmails = useMemo(() => isTemplate ? [SLOT] : parseEmails(emails), [emails,isTemplate]);
   const fileUrl = useObjectUrl(file);
 
   useEffect(() => {
@@ -549,31 +565,35 @@ function UploadDocument({ project }) {
   async function submit(e) {
     e.preventDefault();
     if (!file || !title.trim()) return;
-    if (signerEmails.some(email => !signatureFields.some(field => normalizeEmail(field.signerEmail) === email))) {
-      alert('Falta marcar al menos un recuadro de firma para cada firmante externo.');
-      return;
-    }
     setBusy(true);
     try {
+      if (!isTemplate && (!signerEmails.every(validEmail) || new Set(signerEmails.map(emailKey)).size !== signerEmails.length))
+        throw Error('Revisá los correos. Cada persona necesita un correo válido y distinto.');
+      if (file.size >= 50*1024*1024 || file.name.length > 255 || title.trim().length > 500 || signerEmails.length > 100)
+        throw Error('Usá un PDF menor de 50 MB, un nombre de hasta 255 caracteres, título de hasta 500 y hasta 100 firmantes.');
+      const pdf = await PDFDocument.load(await file.arrayBuffer()).catch(()=>{throw Error('Elegí un PDF sin contraseña.')});
+      if (signerEmails.length) checkLayout(signatureFields,signerEmails,pdf.getPageCount());
+      checkPages(pdf,signatureFields);
       const hash = await sha256File(file);
-      const initialSignatureStatus = signerEmails.map((email) => ({
+      const initialSignatureStatus = (isTemplate ? [] : signerEmails).map((email) => ({
         email: normalizeEmail(email),
         status: 'pending',
         displayName: '',
         signedAtIso: '',
       }));
       const docRef = await addDoc(collection(db, 'projects', project.id, 'documents'), {
-        title: title.trim(), fileName: file.name, contentType: file.type || 'application/octet-stream', size: file.size,
-        sha256: hash, signerEmails, signatureFields, signatureStatus: initialSignatureStatus, uploadedByUid: auth.currentUser.uid, uploadedByEmail: normalizeEmail(auth.currentUser.email),
+        title: title.trim(), fileName: file.name, contentType: 'application/pdf', size: file.size,
+        sha256: hash, isTemplate, signerEmails:isTemplate ? [] : signerEmails, signatureFields, signatureStatus: initialSignatureStatus, uploadedByUid: auth.currentUser.uid, uploadedByEmail: normalizeEmail(auth.currentUser.email),
         createdAt: serverTimestamp(), updatedAt: serverTimestamp()
       });
       const storagePath = `projects/${project.id}/documents/${docRef.id}/${file.name}`;
-      await uploadBytes(ref(storage, storagePath), file, { contentType: file.type, customMetadata: { projectId: project.id, docId: docRef.id, sha256: hash } });
-      const docPayload = { id: docRef.id, projectId: project.id, title: title.trim(), fileName: file.name, contentType: file.type || 'application/octet-stream', storagePath, sha256: hash, signerEmails, signatureFields };
+      await uploadBytes(ref(storage, storagePath), file, { contentType: 'application/pdf', customMetadata: { projectId: project.id, docId: docRef.id, sha256: hash } });
+      const docPayload = { id: docRef.id, projectId: project.id, title: title.trim(), fileName: file.name, contentType: 'application/pdf', storagePath, sha256: hash, signerEmails, signatureFields };
       const batch = writeBatch(db);
       batch.update(docRef, { storagePath, updatedAt: serverTimestamp() });
-      writeSignatureRequests(batch, project, docPayload);
+      if (!isTemplate) writeSignatureRequests(batch, project, docPayload);
       await batch.commit();
+      e.target.reset();
       setTitle(''); setEmails(''); setFile(null); setSignatureFields([]);
     } catch (err) {
       alert(err?.message || 'No pudimos preparar las solicitudes de firma.');
@@ -582,11 +602,60 @@ function UploadDocument({ project }) {
 
   return <form className="stack" onSubmit={submit}>
     <Field label="Título"><input value={title} onChange={(e)=>setTitle(e.target.value)} placeholder="Ej: Cesión de imagen - Actor"/></Field>
-    <Field label="Correos de firmantes externos" hint="Estos correos solo podrán ver y firmar este documento puntual. No son colaboradores internos."><textarea value={emails} onChange={(e)=>setEmails(e.target.value)} placeholder="persona@gmail.com, otra@empresa.com"/></Field>
-    <Field label="Archivo"><input type="file" accept="application/pdf,image/*,.doc,.docx" onChange={(e)=>setFile(e.target.files?.[0] || null)}/></Field>
+    <Field label="Formato">
+      <select value={isTemplate?'copies':'shared'} onChange={e=>{setTemplate(e.target.value==='copies');setSignatureFields([])}}>
+        <option value="shared">Un documento compartido</option>
+        {!project.portalManaged && <option value="copies">Plantilla para copias privadas</option>}
+      </select>
+    </Field>
+    {isTemplate ? <p>Prepará los campos una vez. Guardá la plantilla y elegí los correos en «Crear copias». Cada persona recibe su propio contrato en GB Sign.</p> :
+    <Field label="Correos de firmantes externos" hint="Todos los firmantes verán el mismo documento y los datos firmados. Dejá este campo vacío para guardar el PDF sin pedir firmas."><textarea value={emails} onChange={(e)=>setEmails(e.target.value)} placeholder="persona@gmail.com, otra@empresa.com"/></Field>}
+    <Field label="Archivo"><input type="file" accept="application/pdf,.pdf" onChange={(e)=>{setFile(e.target.files?.[0] || null); setSignatureFields([])}}/></Field>
     {file && signerEmails.length > 0 && <SignatureFieldDesigner fileUrl={fileUrl} fileName={file.name} contentType={file.type} signerEmails={signerEmails} fields={signatureFields} onChange={setSignatureFields}/>} 
-    <Button disabled={busy}>{busy ? 'Subiendo...' : 'Cargar y solicitar firmas'}</Button>
+    <Button disabled={busy||!file||!title.trim()}>{busy ? 'Subiendo...' : isTemplate ? 'Guardar plantilla' : signerEmails.length ? 'Cargar y solicitar firmas' : 'Guardar PDF sin pedir firmas'}</Button>
   </form>;
+}
+
+function TemplateRow({project,docu}) {
+  const [open,setOpen] = useState(false);
+  const [text,setText] = useState('');
+  const [busy,setBusy] = useState(false);
+  const [notice,setNotice] = useState('');
+  const {url,error} = usePrivateDocumentPreview(open ? docu.storagePath : '',docu.sha256);
+  const recipients = parseEmails(text);
+  const ready = recipients.length > 0 && recipients.length <= 50 && recipients.every(validEmail);
+  async function submit(){
+    if (!ready || busy || !window.confirm('¿Preparar '+recipients.length+' copias privadas de «'+docu.title+'»? Las solicitudes quedarán disponibles en GB Sign.')) return;
+    setBusy(true);
+    setNotice('');
+    try {
+      const call = httpsCallable(functions,'generateDocumentArtifacts',{timeout:125000});
+      const data = {created:[],existing:[],failed:[]};
+      for (let i=0;i<recipients.length;i+=10) {
+        setNotice('Preparando copias · '+i+' de '+recipients.length);
+        const result = await call({action:'prepareTemplateCopies',projectId:project.id,templateId:docu.id,
+          sha256:docu.sha256,layoutKey:layoutKey(docu.signatureFields),recipients:recipients.slice(i,i+10)});
+        for(const key of Object.keys(data)) data[key].push(...result.data[key]);
+      }
+      setNotice('Nuevas copias: '+data.created.length+' · Ya existían: '+data.existing.length+
+        (data.failed.length?' · Reintentá los '+data.failed.length+' correos pendientes.':' · Todo listo. Compartí los enlaces desde cada copia.'));
+      setText(data.failed.join('\n'));
+    } catch (e) { setNotice((e.message || 'Falló la preparación.')+' Podés reintentar la misma lista sin duplicar copias.') }
+    finally {setBusy(false)}
+  }
+  return <>
+    <div className="tr"><span><strong>{docu.title}</strong><small>{docu.fileName}</small></span><span>Una persona por copia</span>
+      <span><Badge>Plantilla</Badge></span><Button type="button" disabled={!docu.storagePath||busy} onClick={()=>setOpen(!open)}>{open?'Cerrar':'Crear copias'}</Button></div>
+    {open && <div className="editorRow stack">
+      {url ? <DocumentSurface url={url} fileName={docu.fileName} contentType={docu.contentType} fields={docu.signatureFields} designer/> : <p>{error || 'Preparando vista previa…'}</p>}
+      <Field label="Destinatarios" hint="Hasta 50 correos por vez. Cada persona ve solo su copia. Un correo repetido conserva la copia anterior.">
+        <textarea disabled={busy} value={text} onChange={e=>setText(e.target.value)} placeholder="Un correo por línea o separados por comas"/>
+      </Field>
+      <div className="chips">{recipients.map(e=><Badge key={e} tone={validEmail(e)?'neutral':'warn'}>{e}</Badge>)}</div>
+      <Button disabled={busy||!url||!ready} onClick={submit}>{busy?'Preparando…':'Solicitar firma en '+recipients.length+' copias privadas'}</Button>
+      <p role="status">{notice}</p>
+    </div>}
+  </>;
 }
 
 function Members({ project, currentUser, canManage }) {
@@ -612,7 +681,6 @@ function Members({ project, currentUser, canManage }) {
 }
 
 function DocumentRow({ project, docu, signatures, isAdmin }) {
-  const [url, setUrl] = useState('');
   const [pdfBusy, setPdfBusy] = useState('');
   const [editFields, setEditFields] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
@@ -621,8 +689,15 @@ function DocumentRow({ project, docu, signatures, isAdmin }) {
   const isPdf = (docu.contentType || '').includes('pdf') || /\.pdf$/i.test(docu.fileName || '');
 
   async function openFile() {
-    const u = await getDownloadURL(ref(storage, docu.storagePath));
-    setUrl(u); window.open(u, '_blank', 'noopener,noreferrer');
+    const tab = window.open('about:blank','_blank');
+    try {
+      if (tab) tab.opener = null;
+      const blob = await getBlob(ref(storage,docu.storagePath));
+      if (!tab) {downloadBytes(docu.fileName,blob,blob.type);return}
+      const url = URL.createObjectURL(blob);
+      tab.location.replace(url);
+      window.setTimeout(()=>URL.revokeObjectURL(url),120000);
+    } catch { tab?.close(); alert('No pudimos abrir el original con esta cuenta.') }
   }
 
   function evidence() {
@@ -693,14 +768,14 @@ function DocumentRow({ project, docu, signatures, isAdmin }) {
     <div className="tr"><span data-label="Documento"><strong>{docu.title}</strong><small>{docu.fileName}<br/>Campos de firma: {(docu.signatureFields || []).length}</small></span><span data-label="Firmantes">{(docu.signerEmails || []).map((e)=><small key={e}>{e}</small>)}</span><span data-label="Estado"><Badge tone={tone}>{statusFor(docu, signatures)}</Badge></span><span className="actions adminActions" data-label="Acciones">
       <IconAction label="Ver original" onClick={openFile}><ExternalLink size={16}/></IconAction>
       <IconAction label="Links y QR" onClick={() => setShareOpen((v)=>!v)} active={shareOpen}><QrCode size={16}/></IconAction>
-      <IconAction disabled={docu.signatureLocked||docu.portalManaged} label="Campos de firma" onClick={() => setEditFields((v)=>!v)} active={editFields}><PenLine size={16}/></IconAction>
+      <IconAction disabled={!!signatures.length||!!docu.templateId||docu.signatureLocked||docu.portalManaged} label="Campos de firma" onClick={() => setEditFields((v)=>!v)} active={editFields}><PenLine size={16}/></IconAction>
       <IconAction label={pdfBusy === 'signed' ? 'Generando PDF firmado...' : 'Descargar PDF firmado'} onClick={downloadSignedPdf} disabled={pdfBusy === 'signed'}><FileSignature size={16}/></IconAction>
       <IconAction label={pdfBusy === 'certificate' ? 'Generando certificado...' : 'Descargar certificado de evidencia'} onClick={downloadCertificatePdf} disabled={pdfBusy === 'certificate'}><ShieldCheck size={16}/></IconAction>
       <IconAction label="Descargar evidencia técnica JSON" onClick={evidence}><ClipboardCopy size={16}/></IconAction>
-      {isAdmin && !docu.signatureLocked && !docu.portalManaged && <IconAction danger label={deletingDoc ? 'Borrando documento...' : 'Borrar documento'} onClick={deleteDocument} disabled={deletingDoc}><Trash2 size={16}/></IconAction>}
+      {isAdmin && !signatures.length && !docu.signatureLocked && !docu.portalManaged && <IconAction danger label={deletingDoc ? 'Borrando documento...' : 'Borrar documento'} onClick={deleteDocument} disabled={deletingDoc}><Trash2 size={16}/></IconAction>}
     </span></div>
     {shareOpen && <SignatureSharePanel project={project} docu={docu}/>}
-    {editFields && <EditSignatureFields project={project} docu={docu} onClose={() => setEditFields(false)}/>} 
+    {editFields && !docu.signatureLocked && !signatures.length && <EditSignatureFields project={project} docu={docu} onClose={() => setEditFields(false)}/>}
   </>;
 }
 
@@ -821,18 +896,6 @@ function safeFileName(value = 'documento') {
     .slice(0, 90) || 'documento';
 }
 
-function signedAtDate(sig) {
-  return sig?.signedAt?.toDate ? sig.signedAt.toDate() : sig?.signedAt ? new Date(sig.signedAt) : null;
-}
-
-function signedAtText(sig) {
-  const d = signedAtDate(sig);
-  if (!d || Number.isNaN(d.getTime())) return 'Fecha no disponible';
-  return new Intl.DateTimeFormat('es-AR', {
-    dateStyle: 'full', timeStyle: 'long', timeZone: 'America/Argentina/Buenos_Aires'
-  }).format(d) + ' (Argentina)';
-}
-
 function isPdfDocument(docu = {}) {
   return (docu.contentType || '').includes('pdf') || /\.pdf$/i.test(docu.fileName || '');
 }
@@ -875,294 +938,39 @@ async function downloadStoragePath(path, filename) {
   downloadBytes(filename, blob, blob.type || 'application/pdf');
 }
 
-function usePrivateDocumentPreview(path) {
+function usePrivateDocumentPreview(path, expectedHash) {
   const [preview, setPreview] = useState(null);
   useEffect(() => {
     if (!path) return;
     let disposed = false;
     let url;
-    getBlob(ref(storage, path)).then(blob => {
+    getBlob(ref(storage, path)).then(async blob => {
+      if (expectedHash && await sha256Bytes(await blob.arrayBuffer()) !== expectedHash) {
+        if (!disposed) setPreview({path,expectedHash,error:'El archivo cambió. Pedí una nueva solicitud de firma.'});
+        return;
+      }
       if (disposed) return;
       url = URL.createObjectURL(blob);
-      setPreview({ path, url });
+      setPreview({ path, url, expectedHash });
     }).catch(() => {
-      if (!disposed) setPreview({ path, error: 'No pudimos abrir el documento con esta cuenta.' });
+      if (!disposed) setPreview({ path, expectedHash, error: 'No pudimos abrir el documento con esta cuenta.' });
     });
     return () => { disposed = true; if (url) URL.revokeObjectURL(url); };
-  }, [path]);
-  return preview?.path === path ? preview : {};
+  }, [path,expectedHash]);
+  return preview?.path === path && preview?.expectedHash === expectedHash ? preview : {};
 }
-
-function dataUrlToBytes(dataUrl = '') {
-  const base64 = String(dataUrl).split(',')[1] || '';
-  const binary = atob(base64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
-  return bytes;
-}
-
-function fitImage(image, maxWidth, maxHeight) {
-  const scale = Math.min(maxWidth / image.width, maxHeight / image.height);
-  return { width: image.width * scale, height: image.height * scale };
-}
-
-async function fetchDocumentBytes(docu) {
-  const u = await getDownloadURL(ref(storage, docu.storagePath));
-  const response = await fetch(u);
-  if (!response.ok) throw new Error(`Storage respondió ${response.status}`);
-  return response.arrayBuffer();
-}
-
-async function buildSignedPdf({ project, docu, signatures }) {
-  const originalBytes = await fetchDocumentBytes(docu);
-  const originalHash = await sha256Bytes(originalBytes);
-  if (docu.sha256 && originalHash !== docu.sha256) {
-    throw new Error('El hash del archivo descargado no coincide con el hash guardado. No se genera el PDF firmado.');
-  }
-
-  const pdfDoc = await PDFDocument.load(originalBytes, { ignoreEncryption: false });
-  const fonts = await loadPdfFonts(pdfDoc);
-  pdfDoc.setTitle(`${docu.title} - firmado electrónicamente por GB Sign`);
-  pdfDoc.setSubject('PDF con firmas electrónicas visuales y certificado de evidencia generado por GB Sign.');
-  pdfDoc.setKeywords(['GB Sign', 'firma electrónica', 'evidencia', docu.sha256 || '']);
-  pdfDoc.setProducer('GB Sign');
-  pdfDoc.setCreator('GB Sign');
-  pdfDoc.setModificationDate(new Date());
-
-  for (const sig of signatures) {
-    const field = sig.signatureField || (docu.signatureFields || []).find((f) => f.id === sig.fieldId || normalizeEmail(f.signerEmail) === normalizeEmail(sig.email));
-    if (!field) continue;
-    const pageIndex = Math.max(0, Math.min(pdfDoc.getPageCount() - 1, Number(field.page || 1) - 1));
-    const page = pdfDoc.getPage(pageIndex);
-    await drawSignatureStamp(pdfDoc, page, field, sig, fonts);
-  }
-
-  await appendEvidencePages(pdfDoc, { project, docu, signatures, originalHash, fonts, includeLegalNote: true });
-  return pdfDoc.save();
-}
-
-async function buildEvidenceCertificatePdf({ project, docu, signatures }) {
-  const pdfDoc = await PDFDocument.create();
-  const fonts = await loadPdfFonts(pdfDoc);
-  let originalHash = docu.sha256 || '';
-  try {
-    const originalBytes = await fetchDocumentBytes(docu);
-    originalHash = await sha256Bytes(originalBytes);
-  } catch (err) {
-    console.warn('No se pudo recalcular hash del documento para el certificado:', err.message);
-  }
-  pdfDoc.setTitle(`${docu.title} - certificado de evidencia GB Sign`);
-  pdfDoc.setSubject('Certificado de evidencia de firma electrónica generado por GB Sign.');
-  pdfDoc.setKeywords(['GB Sign', 'firma electrónica', 'certificado de evidencia', originalHash || '']);
-  pdfDoc.setProducer('GB Sign');
-  pdfDoc.setCreator('GB Sign');
-  pdfDoc.setCreationDate(new Date());
-  await appendEvidencePages(pdfDoc, { project, docu, signatures, originalHash, fonts, includeLegalNote: true });
-  return pdfDoc.save();
-}
-
-async function loadPdfFonts(pdfDoc) {
-  return {
-    regular: await pdfDoc.embedFont(StandardFonts.Helvetica),
-    bold: await pdfDoc.embedFont(StandardFonts.HelveticaBold),
-    italic: await pdfDoc.embedFont(StandardFonts.HelveticaOblique),
-  };
-}
-
-async function drawSignatureStamp(pdfDoc, page, field, sig, fonts) {
-  const { width, height } = page.getSize();
-  const fieldW = Math.max(1, Number(field.w || 0.28) * width);
-  const fieldH = Math.max(1, Number(field.h || 0.075) * height);
-  const boxW = Math.min(width - 24, Math.max(170, Math.min(fieldW, 280)));
-  const boxH = Math.min(height - 24, Math.max(62, Math.min(fieldH, 92)));
-  const fieldX = Number(field.x || 0) * width;
-  const fieldY = height - (Number(field.y || 0) * height) - fieldH;
-  const rawX = fieldX + Math.max(0, (fieldW - boxW) / 2);
-  const rawY = fieldY + Math.max(0, (fieldH - boxH) / 2);
-  const x = Math.max(12, Math.min(width - boxW - 12, rawX));
-  const y = Math.max(12, Math.min(height - boxH - 12, rawY));
-  const pad = Math.max(3, Math.min(6, boxH * 0.075));
-  const canShowMeta = true;
-  const metaH = canShowMeta ? Math.min(23, Math.max(14, boxH * 0.25)) : 0;
-
-  page.drawRectangle({ x, y, width: boxW, height: boxH, borderColor: rgb(0.08, 0.08, 0.08), borderWidth: 0.9, color: rgb(1, 1, 1), opacity: 0.94 });
-  if (canShowMeta) {
-    page.drawLine({ start: { x: x + pad, y: y + metaH + 1 }, end: { x: x + boxW - pad, y: y + metaH + 1 }, thickness: 0.5, color: rgb(0.1, 0.1, 0.1) });
-  }
-
-  const signatureAreaH = Math.max(8, boxH - metaH - pad * 1.5);
-  const signatureY = y + metaH + Math.max(2, pad * 0.45);
-  if (sig.signatureType === 'drawn' && sig.signatureImage) {
-    try {
-      const png = await pdfDoc.embedPng(dataUrlToBytes(sig.signatureImage));
-      const dims = fitImage(png, boxW - pad * 1.2, signatureAreaH);
-      page.drawImage(png, { x: x + (boxW - dims.width) / 2, y: signatureY + Math.max(0, (signatureAreaH - dims.height) / 2), width: dims.width, height: dims.height });
-    } catch (err) {
-      drawFittedText(page, sig.displayName || sig.typedName || sig.email || 'Firma', fonts.italic, x + pad, signatureY + signatureAreaH * 0.38, boxW - pad * 2, Math.min(22, signatureAreaH * 0.55), 6);
-    }
-  } else {
-    drawFittedText(page, sig.typedName || sig.displayName || sig.email || 'Firma', fonts.italic, x + pad, signatureY + signatureAreaH * 0.35, boxW - pad * 2, Math.min(24, Math.max(10, signatureAreaH * 0.55)), 6);
-  }
-
-  if (canShowMeta) {
-    const line1 = `DNI ${sig.dni || '-'} · ${sig.displayName || sig.typedName || 'Firmante'}`;
-    const line2 = `${sig.email || '-'} · ${compactDate(sig)}`;
-    const size1 = Math.min(6.6, Math.max(4.6, metaH * 0.26));
-    const size2 = Math.min(5.8, Math.max(4.2, metaH * 0.22));
-    drawFittedText(page, line1, fonts.bold, x + pad, y + metaH - size1 - 2, boxW - pad * 2, size1, 4);
-    drawFittedText(page, line2, fonts.regular, x + pad, y + 3.2, boxW - pad * 2, size2, 4);
-  }
-}
-
-function drawFittedText(page, text, font, x, y, maxWidth, maxSize, minSize = 4) {
-  const size = fitTextSize(font, text, maxWidth, maxSize, minSize);
-  const clean = truncateToWidth(font, text, maxWidth, size);
-  page.drawText(clean, { x, y, size, font, color: rgb(0.06, 0.06, 0.06), maxWidth });
-}
-
-function fitTextSize(font, text, maxWidth, maxSize, minSize = 4) {
-  let size = Math.max(minSize, maxSize);
-  while (size > minSize && font.widthOfTextAtSize(String(text || ''), size) > maxWidth) size -= 0.5;
-  return Math.max(minSize, size);
-}
-
-function truncateToWidth(font, text, maxWidth, size) {
-  const value = String(text || '');
-  if (font.widthOfTextAtSize(value, size) <= maxWidth) return value;
-  let next = value;
-  while (next.length > 3 && font.widthOfTextAtSize(`${next}…`, size) > maxWidth) next = next.slice(0, -1);
-  return `${next}…`;
-}
-
-function compactDate(sig) {
-  const d = signedAtDate(sig);
-  if (!d || Number.isNaN(d.getTime())) return 'fecha no disponible';
-  return new Intl.DateTimeFormat('es-AR', { dateStyle: 'short', timeStyle: 'short', timeZone: 'America/Argentina/Buenos_Aires' }).format(d);
-}
-
-async function appendEvidencePages(pdfDoc, { project, docu, signatures, originalHash, fonts, includeLegalNote = true }) {
-  const margin = 42;
-  let page = pdfDoc.addPage([595.28, 841.89]);
-  let y = 792;
-
-  const newPage = () => {
-    page = pdfDoc.addPage([595.28, 841.89]);
-    y = 792;
-  };
-
-  const ensure = (needed = 80) => { if (y < margin + needed) newPage(); };
-  const text = (value, opts = {}) => {
-    const size = opts.size || 10;
-    const font = opts.bold ? fonts.bold : opts.italic ? fonts.italic : fonts.regular;
-    const color = opts.color || rgb(0.08, 0.08, 0.08);
-    const lines = wrapText(String(value ?? ''), opts.maxChars || 92);
-    for (const line of lines) {
-      ensure(size + 6);
-      page.drawText(line, { x: opts.x || margin, y, size, font, color, maxWidth: 510 });
-      y -= size + 5;
-    }
-  };
-  const row = (label, value) => {
-    ensure(28);
-    page.drawText(label, { x: margin, y, size: 9, font: fonts.bold, color: rgb(0.16, 0.16, 0.16), maxWidth: 135 });
-    const lines = wrapText(String(value ?? '-'), 74);
-    for (const line of lines) {
-      page.drawText(line, { x: margin + 145, y, size: 9, font: fonts.regular, color: rgb(0.08, 0.08, 0.08), maxWidth: 365 });
-      y -= 13;
-    }
-    y -= 3;
-  };
-
-  page.drawText('GB Sign', { x: margin, y: 805, size: 16, font: fonts.bold, color: rgb(0.02, 0.02, 0.02) });
-  page.drawText('Certificado de evidencia de firma electrónica', { x: margin, y: 780, size: 20, font: fonts.bold, color: rgb(0.02, 0.02, 0.02) });
-  y = 746;
-
-  text('Este certificado resume la evidencia técnica asociada al documento y a las firmas electrónicas registradas en GB Sign.', { size: 10, maxChars: 88 });
-  y -= 8;
-
-  row('Proyecto', `${project.name || '-'}${project.client ? ` · ${project.client}` : ''}`);
-  row('Documento', `${docu.title || '-'} · ${docu.fileName || '-'}`);
-  row('ID documento', docu.id || '-');
-  row('Hash SHA-256 original', originalHash || docu.sha256 || '-');
-  row('Generado por', normalizeEmail(auth.currentUser?.email || '-') || '-');
-  row('Fecha generación', new Intl.DateTimeFormat('es-AR', { dateStyle: 'full', timeStyle: 'long', timeZone: 'America/Argentina/Buenos_Aires' }).format(new Date()) + ' (Argentina)');
-  row('Cantidad de firmantes', `${signatures.length} firma(s) registradas de ${(docu.signerEmails || []).length} firmante(s) solicitados.`);
-
-  if (includeLegalNote) {
-    y -= 8;
-    text('Nota legal operativa', { size: 12, bold: true, maxChars: 88 });
-    text('GB Sign registra firmas electrónicas con evidencia de autenticación, intención, consentimiento, DNI declarado, hash de integridad del documento y fecha de firma. No reemplaza una firma digital certificada con autoridad certificante, pero busca conservar evidencia suficiente para acreditar autenticidad e integridad si la firma electrónica fuera desconocida.', { size: 9, maxChars: 94 });
-  }
-
-  y -= 10;
-  text('Detalle de firmas', { size: 14, bold: true, maxChars: 88 });
-
-  for (const [index, sig] of signatures.entries()) {
-    ensure(230);
-    page.drawRectangle({ x: margin, y: y - 6, width: 511, height: 1, color: rgb(0.88, 0.88, 0.88) });
-    y -= 24;
-    text(`Firma ${index + 1}: ${sig.displayName || sig.typedName || sig.email || 'Firmante'}`, { size: 12, bold: true, maxChars: 88 });
-    row('Email autenticado', sig.email || '-');
-    row('UID Firebase', sig.uid || '-');
-    row('DNI declarado', sig.dni ? `${sig.dni} (${sig.dniConfirmed ? 'confirmado por el firmante' : 'sin confirmación'})` : '-');
-    row('Fecha y hora', signedAtText(sig));
-    row('Tipo de firma', sig.signatureType === 'drawn' ? 'Firma dibujada con mouse/touch' : 'Firma cursiva generada con nombre');
-    row('Hash firmado', sig.documentSha256 || docu.sha256 || '-');
-    row('Campo visual', sig.fieldId || sig.signatureField?.id || '-');
-    row('User agent', sig.userAgent || '-');
-    row('Acción de intención', sig.intentAction || '-');
-    row('Texto aceptado', sig.acceptedText || ACCEPTANCE_TEXT);
-
-    ensure(82);
-    page.drawText('Representación visual de la firma:', { x: margin, y, size: 9, font: fonts.bold, color: rgb(0.12, 0.12, 0.12) });
-    y -= 68;
-    page.drawRectangle({ x: margin, y, width: 220, height: 56, borderColor: rgb(0.18, 0.18, 0.18), borderWidth: 0.8, color: rgb(1, 1, 1), opacity: 0.95 });
-    if (sig.signatureType === 'drawn' && sig.signatureImage) {
-      try {
-        const png = await pdfDoc.embedPng(dataUrlToBytes(sig.signatureImage));
-        const dims = fitImage(png, 204, 46);
-        page.drawImage(png, { x: margin + 8 + (204 - dims.width) / 2, y: y + 5 + (46 - dims.height) / 2, width: dims.width, height: dims.height });
-      } catch (err) {
-        page.drawText('Firma dibujada registrada', { x: margin + 10, y: y + 23, size: 12, font: fonts.italic });
-      }
-    } else {
-      page.drawText(sig.typedName || sig.displayName || sig.email || 'Firma', { x: margin + 10, y: y + 22, size: 21, font: fonts.italic, color: rgb(0.04, 0.04, 0.04), maxWidth: 200 });
-    }
-    y -= 22;
-  }
-}
-
-function wrapText(value, maxChars = 90) {
-  const words = String(value || '').replace(/\s+/g, ' ').trim().split(' ');
-  const lines = [];
-  let line = '';
-  for (const word of words) {
-    if ((line + ' ' + word).trim().length > maxChars && line) {
-      lines.push(line);
-      line = word;
-    } else {
-      line = (line + ' ' + word).trim();
-    }
-  }
-  if (line) lines.push(line);
-  return lines.length ? lines : ['-'];
-}
-
 
 function EditSignatureFields({ project, docu, onClose }) {
   const [fields, setFields] = useState(docu.signatureFields || []);
-  const [url, setUrl] = useState('');
+  const {url,error} = usePrivateDocumentPreview(docu.storagePath,docu.sha256);
   const [busy, setBusy] = useState(false);
-  useEffect(() => {
-    getDownloadURL(ref(storage, docu.storagePath)).then(setUrl).catch((err) => console.warn('No se pudo abrir el documento:', err.message));
-  }, [docu.storagePath]);
   async function save() {
     setBusy(true);
     try {
       const normalizedFields = normalizeSignatureFields(fields);
-      if ((docu.signerEmails || []).some(email => !normalizedFields.some(field => normalizeEmail(field.signerEmail) === normalizeEmail(email)))) {
-        throw new Error('Cada firmante necesita al menos un recuadro de firma.');
-      }
+      const pdf = await PDFDocument.load(await (await fetch(url)).arrayBuffer());
+      checkLayout(normalizedFields,docu.signerEmails || [],pdf.getPageCount());
+      checkPages(pdf,normalizedFields);
       const batch = writeBatch(db);
       batch.update(doc(db, 'projects', project.id, 'documents', docu.id), { signatureFields: normalizedFields, updatedAt: serverTimestamp() });
       writeSignatureRequests(batch, project, { ...docu, signatureFields: normalizedFields }, true);
@@ -1174,8 +982,8 @@ function EditSignatureFields({ project, docu, onClose }) {
   }
   return <div className="editorRow"><Card>
     <div className="cardHead"><h3>Campos de firma: {docu.title}</h3><Button variant="ghost" onClick={onClose}>Cerrar</Button></div>
-    {url ? <SignatureFieldDesigner fileUrl={url} fileName={docu.fileName} contentType={docu.contentType} signerEmails={docu.signerEmails || []} fields={fields} onChange={setFields}/> : <p>Cargando vista previa...</p>}
-    <div className="actions"><Button onClick={save} disabled={busy}>{busy ? 'Guardando...' : 'Guardar campos'}</Button></div>
+    {url ? <SignatureFieldDesigner fileUrl={url} fileName={docu.fileName} contentType={docu.contentType} signerEmails={docu.signerEmails || []} fields={fields} onChange={setFields}/> : <p>{error||'Cargando vista previa...'}</p>}
+    <div className="actions"><Button onClick={save} disabled={busy||!url}>{busy ? 'Guardando...' : 'Guardar campos'}</Button></div>
   </Card></div>;
 }
 
@@ -1253,7 +1061,7 @@ function PendingDoc({ request, user, directOpen = false, onFocus, focusMode = fa
       </div>}
     </Card>}
     {isOpen && !signed && focusMode && <details className="signingStatusDisclosure"><summary>Estado de firmas</summary><div className="signingStatusPopover"><SignatureStatusPanel docu={docu || request} currentEmail={user.email}/></div></details>}
-    {isOpen && !signed && <SigningRoom request={request} user={user} docu={docu}/>} 
+    {isOpen && !signed && <SigningRoom key={JSON.stringify([request.id,request.sha256,request.signatureFields])} request={request} user={user} docu={docu}/>}
   </div>;
 }
 
@@ -1375,118 +1183,16 @@ function useSigningDocumentViewport(url) {
 }
 
 function MobileFullSigningRoom({ request, user }) {
-  const [docu, setDocu] = useState(null);
-  const [signed, setSigned] = useState(false);
-  const alreadySigned = signed || request.status === 'signed';
-  const { url, error: previewError } = usePrivateDocumentPreview(alreadySigned ? '' : request.storagePath);
-  const documentPanelRef = useSigningDocumentViewport(url);
-  const [activeFieldId, setActiveFieldId] = useState('');
-  const [fieldClicked, setFieldClicked] = useState(false);
-  const [signatureMode, setSignatureMode] = useState('drawn');
-  const [typedName, setTypedName] = useState(user.displayName || '');
-  const [signatureImage, setSignatureImage] = useState('');
-  const [mobileSignatureReceived, setMobileSignatureReceived] = useState(false);
-  const [signatureEditorOpen, setSignatureEditorOpen] = useState(true);
-  const [dni, setDni] = useState('');
-  const [dniConfirmed, setDniConfirmed] = useState(false);
-  const [consent, setConsent] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const fields = (request.signatureFields || []).filter((f) => normalizeEmail(f.signerEmail) === normalizeEmail(user.email));
-  const activeField = fields.find((f) => f.id === activeFieldId) || null;
-  const cleanDni = normalizeDni(dni);
-
-  useEffect(() => onSnapshot(doc(db, 'projects', request.projectId, 'documents', request.docId), (snap) => {
-    if (snap.exists()) setDocu({ id: snap.id, projectId: request.projectId, ...snap.data() });
-  }, (err) => console.warn('No se pudo cargar documento mobile:', err.message)), [request.projectId, request.docId]);
-
-  useEffect(() => onSnapshot(doc(db, 'projects', request.projectId, 'documents', request.docId, 'signatures', user.uid), (snap) => setSigned(snap.exists()),
-    (err) => console.warn('No se pudo cargar firma mobile:', err.message)), [request.projectId, request.docId, user.uid]);
-
-  function selectSignatureField(fieldId) {
-    setActiveFieldId(fieldId);
-    setFieldClicked(true);
-    if (window.matchMedia('(max-width: 900px)').matches) {
-      setTimeout(() => document.getElementById('mobile-signature-controls')?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 120);
-    }
-  }
-
-  async function submit() {
-    if (!activeField || !fieldClicked) { alert('Primero tocá el recuadro de firma marcado dentro del documento.'); return; }
-    if (signatureMode === 'drawn' && !signatureImage) { alert('Dibujá tu firma con el dedo o elegí firma cursiva.'); return; }
-    if (signatureMode === 'typed' && !typedName.trim()) { alert('Completá tu nombre para la firma cursiva.'); return; }
-    if (!cleanDni || cleanDni.length < 6) { alert('Completá tu DNI con números.'); return; }
-    if (!dniConfirmed) { alert('Confirmá que el DNI ingresado es correcto.'); return; }
-    if (!consent) { alert('Aceptá el consentimiento de firma electrónica.'); return; }
-    setBusy(true);
-    try {
-      const finalSignatureImage = signatureMode === 'drawn' ? await trimSignatureDataUrl(signatureImage) : '';
-      if (finalSignatureImage) setSignatureImage(finalSignatureImage);
-      const signDocument = httpsCallable(functions, 'signDocument');
-      await signDocument({
-        projectId: request.projectId,
-        docId: request.docId,
-        documentSha256: request.sha256,
-        requestId: request.id,
-        fieldId: activeField.id,
-        signatureField: activeField,
-        signatureType: signatureMode,
-        signatureImage: signatureMode === 'drawn' ? finalSignatureImage : '',
-        typedName: signatureMode === 'typed' ? typedName.trim() : '',
-        dni: cleanDni,
-        dniEntered: dni.trim(),
-        acceptedText: ACCEPTANCE_TEXT,
-        clientEvidence: {
-          userAgent: navigator.userAgent,
-          screen: { width: window.screen?.width || null, height: window.screen?.height || null, pixelRatio: window.devicePixelRatio || 1 },
-          timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || '',
-          language: navigator.language || '',
-          fullMobileFlow: true,
-        },
-      });
-      setSigned(true);
-    } catch (err) {
-      console.error(err);
-      alert(err?.message || 'No se pudo completar la firma.');
-    } finally { setBusy(false); }
-  }
-
-  if (alreadySigned) return <PendingDoc request={{ ...request, status: 'signed' }} user={user} focusMode />;
-
-  return <Card className="mobileSignCard mobileFullCard">
-    <div className="mobileSignTop"><ShieldCheck size={34}/><div><h1>Revisar y firmar</h1><p>{docu?.title || request.title || request.fileName || 'Documento'}</p></div></div>
-    <div className="signingLayout">
-      <section ref={documentPanelRef} className="signingDocument" aria-label="Documento a firmar">
-        <div className="signingSectionHeading"><span className="eyebrow">Paso 1</span><h3>Revisá el documento</h3><p>Leé el contenido y seleccioná tu recuadro de firma.</p></div>
-        <div className={`signStepNotice ${fieldClicked ? 'done' : ''}`}><strong>{fieldClicked ? 'Recuadro seleccionado' : 'Paso 1: tocá el recuadro de firma marcado'}</strong><span>{fieldClicked ? 'Ahora completá tu firma, DNI y consentimiento.' : 'Revisá el documento y tocá el campo de firma asignado a tu correo.'}</span></div>
-        {url ? <DocumentPreview url={url} fileName={request.fileName} contentType={request.contentType} fields={fields} activeFieldId={activeFieldId} onSelectField={selectSignatureField} signatures={buildPreviewSignatures(fieldClicked ? activeField : null, signatureMode, signatureImage, typedName)}/> : previewError ? <p role="alert">{previewError}</p> : <p>Cargando documento...</p>}
-      </section>
-      <aside id="mobile-signature-controls" className="mobileControlStack signingDetails" aria-label="Datos del firmante y confirmación">
-        <Card>
-          <h3>Paso 2 · Tus datos</h3>
-          <div className="signerIdentity"><strong>{user.displayName || 'Firmante'}</strong><span>{normalizeEmail(user.email)}</span></div>
-          <Field label="DNI"><input inputMode="numeric" value={dni} onChange={(e)=>setDni(e.target.value)} placeholder="Ej: 34553626"/></Field>
-          <label className="check compactCheck"><input type="checkbox" checked={dniConfirmed} onChange={(e)=>setDniConfirmed(e.target.checked)}/><span>Confirmo que el DNI ingresado me corresponde.</span></label>
-        </Card>
-        <Card>
-          <h3>Paso 3 · Tu firma</h3>
-          <div className="modeTabs"><button type="button" className={signatureMode === 'drawn' ? 'active' : ''} onClick={() => setSignatureMode('drawn')}>Dibujar con el dedo</button><button type="button" className={signatureMode === 'typed' ? 'active' : ''} onClick={() => setSignatureMode('typed')}>Nombre cursiva</button></div>
-          {signatureMode === 'drawn' ? <SignaturePad onChange={setSignatureImage}/> : <Field label="Nombre a firmar"><input value={typedName} onChange={(e)=>setTypedName(e.target.value)} placeholder="Tu nombre completo"/></Field>}
-        </Card>
-        <Card className="signingConfirmation">
-          <h3>Paso 4 · Confirmá</h3>
-          <label className="check"><input type="checkbox" checked={consent} onChange={(e)=>setConsent(e.target.checked)}/><span>{ACCEPTANCE_TEXT}</span></label>
-          <Button onClick={submit} disabled={busy || !fieldClicked || !activeField}>{busy ? 'Firmando...' : fieldClicked ? 'Confirmar firma electrónica' : 'Primero tocá el recuadro'}</Button>
-        </Card>
-      </aside>
-    </div>
-  </Card>;
+  return <PendingDoc request={request} user={user} focusMode/>;
 }
 
 function SigningRoom({ request, user, docu }) {
-  const { url, error: previewError } = usePrivateDocumentPreview(request.storagePath);
+  const { url, error: previewError } = usePrivateDocumentPreview(request.storagePath,request.sha256);
   const documentPanelRef = useSigningDocumentViewport(url);
   const [activeFieldId, setActiveFieldId] = useState('');
-  const [fieldClicked, setFieldClicked] = useState(false);
+  const [reviewedIds, setReviewed] = useState([]);
+  const [fieldValues,setValues] = useState({});
+  const [reviewConfirmed,setReviewConfirmed] = useState(false);
   const [signatureMode, setSignatureMode] = useState('drawn');
   const [typedName, setTypedName] = useState(user.displayName || '');
   const [signatureImage, setSignatureImage] = useState('');
@@ -1497,8 +1203,16 @@ function SigningRoom({ request, user, docu }) {
   const [consent, setConsent] = useState(false);
   const [busy, setBusy] = useState(false);
   const fields = (request.signatureFields || []).filter((f) => normalizeEmail(f.signerEmail) === normalizeEmail(user.email));
-  const activeField = fields.find((f) => f.id === activeFieldId) || null;
+  const stamps = sortedSignatureFields(fields.filter(isStamp));
+  const next = stamps.find(f=>!reviewedIds.includes(f.id));
+  const fieldClicked = stamps.length > 0 && !next;
+  const activeField = stamps.find(f=>f.id===activeFieldId);
   const cleanDni = normalizeDni(dni);
+  const details = sortedSignatureFields(fields.filter(f=>!isStamp(f)));
+  const valueFor = f => f.kind==='dni' ? cleanDni : fieldValues[f.id]?.trim();
+  const previewFields = fields.map(f=>({...f,reviewed:reviewedIds.includes(f.id),value:valueFor(f)}));
+  const review = {fieldId:activeFieldId, layoutKey:layoutKey(fields), reviewedIds,fieldValues,dniConfirmed,reviewConfirmed};
+  useEffect(()=>{setConsent(false);setReviewConfirmed(false)},[signatureMode,typedName,signatureImage,dni,fieldValues,reviewedIds,dniConfirmed]);
   const captureSessionId = useMemo(() => `capture_${request.id}_${user.uid}_${Math.random().toString(36).slice(2)}_${Date.now().toString(36)}`, [request.id, user.uid]);
   const mobileLink = mobileCaptureLink(request.id, captureSessionId);
 
@@ -1540,8 +1254,14 @@ function SigningRoom({ request, user, docu }) {
 
 
   function selectSignatureField(fieldId) {
+    const target = fields.find(f=>f.id===fieldId);
+    if (!target) return;
+    if (!isStamp(target)) {
+      document.getElementById('input-'+(target.kind==='dni'?'dni':target.id))?.focus();
+      return;
+    }
     setActiveFieldId(fieldId);
-    setFieldClicked(true);
+    if (!reviewedIds.includes(fieldId)) setReviewed(prev=>[...prev,fieldId]);
   }
 
   async function sign() {
@@ -1554,7 +1274,7 @@ function SigningRoom({ request, user, docu }) {
     setBusy(true);
     try {
       const finalSignatureImage = signatureMode === 'drawn' ? await trimSignatureDataUrl(signatureImage) : '';
-      if (finalSignatureImage) setSignatureImage(finalSignatureImage);
+      if (extended(fields)) reviewFields(fields,review,cleanDni);
       const signDocument = httpsCallable(functions, 'signDocument');
       await signDocument({
         projectId: request.projectId,
@@ -1562,7 +1282,7 @@ function SigningRoom({ request, user, docu }) {
         documentSha256: request.sha256,
         requestId: request.id,
         fieldId: activeField.id,
-        signatureField: activeField,
+        ...review,
         signatureType: signatureMode,
         signatureImage: signatureMode === 'drawn' ? finalSignatureImage : '',
         typedName: signatureMode === 'typed' ? typedName.trim() : '',
@@ -1586,18 +1306,26 @@ function SigningRoom({ request, user, docu }) {
   const hasDrawnSignature = signatureMode === 'drawn' && Boolean(signatureImage);
   const hasTypedSignature = signatureMode === 'typed' && Boolean(typedName.trim());
   const hasSignatureDraft = hasDrawnSignature || hasTypedSignature;
-  const stepDone = fieldClicked;
+  const missingData = details.find(f=>!valueFor(f));
+  const canReview = fieldClicked && !missingData && cleanDni.length >= 6 && dniConfirmed && hasSignatureDraft;
+  const hint = !stamps.length ? 'Pedí que asignen tus firmas' : next ? 'Tocá la firma de la página '+next.page :
+    !dniConfirmed || cleanDni.length < 6 ? 'Completá y confirmá tu DNI' : missingData ? 'Falta completar '+missingData.label :
+    !hasSignatureDraft ? 'Dibujá tu firma o usá tu nombre' : !reviewConfirmed ? 'Revisá la vista previa' : !consent ? 'Aceptá el consentimiento' : '';
 
   return <Card className="signingRoom">
     <div className="cardHead"><h3>Revisar y firmar</h3><Badge tone={hasSignatureDraft ? 'good' : 'warn'}>{hasSignatureDraft ? 'Firma lista' : 'Firma electrónica'}</Badge></div>
     <div className="signingLayout">
       <section ref={documentPanelRef} className="signingDocument" aria-label="Documento a firmar">
-        <div className="signingSectionHeading"><span className="eyebrow">Paso 1</span><h3>Revisá el documento</h3><p>Leé el contenido y seleccioná tu recuadro de firma.</p></div>
-        <div className={`signStepNotice ${stepDone ? 'done' : hasSignatureDraft ? 'attention' : ''}`}><strong>{fieldClicked ? 'Recuadro seleccionado' : hasSignatureDraft ? 'Firma lista: falta seleccionar el recuadro' : 'Paso obligatorio: presioná el recuadro de firma marcado'}</strong><span>{fieldClicked ? 'Ya podés completar tu DNI y confirmar la firma.' : hasSignatureDraft ? 'La firma ya quedó cargada. Ahora seleccioná el recuadro asignado dentro del documento para vincularla.' : 'Para dejar constancia de intención, seleccioná tu recuadro dentro del documento antes de avanzar.'}</span></div>
-        {url ? <DocumentPreview url={url} fileName={request.fileName} contentType={request.contentType} fields={fields} activeFieldId={activeFieldId} onSelectField={selectSignatureField} signatures={buildPreviewSignatures(fieldClicked ? activeField : null, signatureMode, signatureImage, typedName)}/> : previewError ? <p role="alert">{previewError}</p> : <p>Cargando documento...</p>}
-        <div className="signingFieldStatus">
-            {fields.length ? <div className="chips">{fields.map((f, idx) => <span className={`chip chipButton ${fieldClicked && f.id === activeFieldId ? 'active' : ''}`} key={f.id}>Campo {idx + 1} · {fieldClicked && f.id === activeFieldId ? 'seleccionado' : 'tocá el recuadro en el documento'}</span>)}</div> : <p className="muted">No hay un recuadro asignado a tu mail. Pedile al administrador que configure el campo de firma.</p>}
+        <div className="signingSectionHeading"><span className="eyebrow">Paso 1</span><h3>Revisá el documento</h3></div>
+        <div className={'signStepNotice '+(fieldClicked?'done':'')} aria-live="polite">
+          <strong>{reviewedIds.length} de {stamps.length} firmas revisadas</strong>
+          {next ? <span>Tocá cada recuadro de firma. Vas a confirmar una sola vez al final.</span> :
+            <Button variant="ghost" onClick={()=>document.getElementById('input-dni')?.focus()}>Ir a tus datos</Button>}
         </div>
+        {url ? <DocumentPreview url={url} fileName={request.fileName} contentType={request.contentType}
+          fields={previewFields} activeFieldId={activeFieldId} onSelectField={selectSignatureField}
+          signatures={stamps.filter(f=>reviewedIds.includes(f.id)).flatMap(f=>buildPreviewSignatures(f, signatureMode, signatureImage, typedName))}/>
+          : previewError ? <p role="alert">{previewError}</p> : <p>Cargando documento…</p>}
       </section>
       <aside className="signingDetails" aria-label="Datos del firmante y confirmación">
         <div className="signControls">
@@ -1605,26 +1333,36 @@ function SigningRoom({ request, user, docu }) {
           <Card>
             <h3>Paso 2 · Tus datos</h3>
             <div className="signerIdentity"><strong>{user.displayName || 'Firmante'}</strong><span>{normalizeEmail(user.email)}</span></div>
-            <Field label="DNI"><input inputMode="numeric" value={dni} onChange={(e)=>setDni(e.target.value)} placeholder="Ej: 34553626"/></Field>
+            <Field label="DNI" hint={details.some(f=>f.kind==='dni')?'Se repite en todos los campos DNI de este documento.':''}><input id="input-dni" inputMode="numeric" maxLength={12} value={dni} onChange={e=>{setDni(normalizeDni(e.target.value));setDniConfirmed(false)}} placeholder="Ej. 34553626"/></Field>
+            {details.filter(f=>f.kind!=='dni').map(f=><Field key={f.id} label={f.label+' · pág. '+f.page}>
+              <input id={'input-'+f.id} required maxLength={120} value={fieldValues[f.id]||''} onChange={e=>setValues({...fieldValues,[f.id]:e.target.value})}/>
+            </Field>)}
             <label className="check compactCheck"><input type="checkbox" checked={dniConfirmed} onChange={(e)=>setDniConfirmed(e.target.checked)}/><span>Confirmo que el DNI ingresado me corresponde.</span></label>
           </Card>
           <Card className="wideCard">
             <div className="signatureSectionHeader"><h3>Paso 3 · Tu firma</h3>{hasSignatureDraft && signatureEditorOpen && <Button variant="ghost" type="button" onClick={() => setSignatureEditorOpen(false)}>Usar esta firma</Button>}</div>
             {hasSignatureDraft && !signatureEditorOpen ? <div className="signatureReadyCard">
               <div className="signatureReadyPreview">{hasDrawnSignature ? <img src={signatureImage} alt="Firma cargada"/> : <span>{typedName.trim()}</span>}</div>
-              <div><strong>Firma lista</strong><p>{mobileSignatureReceived ? 'Recibimos el dibujo desde el celular y ya quedó cargado en esta computadora.' : 'La firma ya quedó cargada para este documento.'}</p><small>Ahora seleccioná el recuadro marcado, completá DNI y consentimiento, y confirmá.</small></div>
+              <div><strong>Firma lista</strong><p>{mobileSignatureReceived ? 'Recibimos el dibujo desde el celular y ya quedó cargado en esta computadora.' : 'La firma ya quedó cargada para este documento.'}</p><small>Verificá las ubicaciones antes de confirmar.</small></div>
               <div className="actions"><Button variant="ghost" type="button" onClick={() => setSignatureEditorOpen(true)}>Modificar firma</Button></div>
             </div> : <>
               <div className="modeTabs"><button type="button" className={signatureMode === 'drawn' ? 'active' : ''} onClick={() => setSignatureMode('drawn')}>Dibujar</button><button type="button" className={signatureMode === 'typed' ? 'active' : ''} onClick={() => setSignatureMode('typed')}>Nombre cursiva</button></div>
-              {signatureMode === 'drawn' ? <SignaturePad onChange={setSignatureImage}/> : <Field label="Nombre a firmar"><input value={typedName} onChange={(e)=>setTypedName(e.target.value)} placeholder="Tu nombre completo"/></Field>}
+              {signatureMode === 'drawn' ? <SignaturePad onChange={setSignatureImage}/> : <Field label="Nombre a firmar"><input value={typedName} onChange={(e)=>setTypedName(e.target.value)} maxLength={120} placeholder="Tu nombre completo"/></Field>}
             </>}
             <details className="signingQrDisclosure"><summary>{mobileSignatureReceived ? 'Firma del celular recibida' : 'Dibujar con el celular'}</summary><MobileQrPrompt link={mobileLink} received={mobileSignatureReceived} signatureImage={signatureMode === 'drawn' ? signatureImage : ''} /></details>
           </Card>
         </div>
         <Card className="signingConfirmation">
-          <h3>Paso 4 · Confirmá</h3>
-          <label className="check"><input type="checkbox" checked={consent} onChange={(e)=>setConsent(e.target.checked)}/><span>{ACCEPTANCE_TEXT}</span></label>
-          <div className="actions"><Button onClick={sign} disabled={busy || !fieldClicked || !activeField}>{busy ? 'Firmando...' : fieldClicked ? 'Confirmar firma electrónica' : 'Primero presioná el recuadro'}</Button></div>
+          <h3>Paso 4 · Revisá y confirmá</h3>
+          <div className="reviewList">{sortedSignatureFields(fields).map(f=>
+            <button type="button" key={f.id} onClick={()=>scrollToSignatureField(f.id)}>
+              <span>Pág. {f.page} · {isStamp(f)?'Firma':f.label}</span>
+              <strong>{isStamp(f)?reviewedIds.includes(f.id)?'✓ Revisada':'Ir al recuadro':valueFor(f)||'Completar'}</strong>
+            </button>)}</div>
+          <label className="check"><input type="checkbox" disabled={!canReview} checked={reviewConfirmed} onChange={e=>{setReviewConfirmed(e.target.checked);setConsent(false)}}/><span>Revisé la vista previa y mis datos. Quiero aplicar esta firma en {stamps.length===1?'el recuadro marcado':'los '+stamps.length+' recuadros marcados'}.</span></label>
+          <label className="check"><input type="checkbox" disabled={!reviewConfirmed} checked={consent} onChange={e=>setConsent(e.target.checked)}/><span>{ACCEPTANCE_TEXT}</span></label>
+          <p role="status">{hint}</p>
+          <Button onClick={sign} disabled={busy || !!hint || !url}>{busy ? 'Firmando…' : 'Confirmar firma electrónica'}</Button>
         </Card>
       </aside>
     </div>
@@ -1639,6 +1377,9 @@ function buildPreviewSignatures(activeField, signatureMode, signatureImage, type
 }
 
 function SignatureFieldDesigner({ fileUrl, fileName, contentType, signerEmails, fields, onChange }) {
+  const [kind,setKind] = useState('signature');
+  const [label,setLabel] = useState('');
+  const [message,setMessage] = useState('');
   const [activeEmail, setActiveEmail] = useState(signerEmails[0] || '');
   const [placing, setPlacing] = useState(false);
   const [draft, setDraft] = useState(null);
@@ -1661,7 +1402,7 @@ function SignatureFieldDesigner({ fileUrl, fileName, contentType, signerEmails, 
     ev.stopPropagation();
     ev.currentTarget.setPointerCapture?.(ev.pointerId);
     const p = point(ev.currentTarget, ev);
-    const next = { page: pageNumber, sx: p.x, sy: p.y, x: p.x, y: p.y, w: 0, h: 0 };
+    const next = { kind, page: pageNumber, sx: p.x, sy: p.y, x: p.x, y: p.y, w: 0, h: 0 };
     drawingRef.current = next;
     setDraft(next);
   }
@@ -1685,7 +1426,7 @@ function SignatureFieldDesigner({ fileUrl, fileName, contentType, signerEmails, 
   function end(ev) {
     if (!drawingRef.current) return;
     ev?.preventDefault?.();
-    const finalDraft = draft || drawingRef.current;
+    const finalDraft = drawingRef.current;
     drawingRef.current = null;
     setDraft(null);
     setPlacing(false);
@@ -1693,49 +1434,58 @@ function SignatureFieldDesigner({ fileUrl, fileName, contentType, signerEmails, 
     const boxedDraft = normalizeDraftBox(finalDraft);
     const clean = normalizeEmail(activeEmail);
     const nextField = {
-      id: `field_${emailKey(clean)}`,
+      id: 'field_' + crypto.randomUUID(), kind,
       signerEmail: clean,
-      label: `Firma de ${clean}`,
+      label: kind==='signature' ? (clean===SLOT?'Firma':'Firma de '+clean) : kind==='text'? label.trim() : kind==='dni'?'DNI':'Domicilio',
       page: Number(boxedDraft.page) || 1,
       x: round(boxedDraft.x), y: round(boxedDraft.y), w: round(boxedDraft.w), h: round(boxedDraft.h),
       createdAtClient: new Date().toISOString(),
     };
-    onChange([...(fields || []).filter((f) => normalizeEmail(f.signerEmail) !== clean), nextField]);
-  }
-
-  function remove(email) {
-    const clean = normalizeEmail(email);
-    onChange((fields || []).filter((f) => normalizeEmail(f.signerEmail) !== clean));
+    try {
+      const next = [...fields,nextField];
+      checkLayout(next, signerEmails, Infinity, true);
+      onChange(next);
+      setMessage('');
+    } catch(e) { setMessage(e.message) }
   }
 
   return <div className="signatureDesigner">
-    <div className="designerToolbar noPageToolbar">
-      <Field label="Firmante"><select value={activeEmail} onChange={(e)=>setActiveEmail(e.target.value)}>{signerEmails.map((e)=><option value={e} key={e}>{e}</option>)}</select></Field>
-      <div className="designerModeBox">
-        <Button type="button" variant={placing ? 'primary' : 'ghost'} onClick={() => setPlacing((v) => !v)}><PenLine size={16}/>{placing ? 'Modo colocar activo' : 'Colocar recuadro'}</Button>
-        {placing && <Button type="button" variant="ghost" onClick={() => { setPlacing(false); setDraft(null); drawingRef.current = null; }}>Volver a navegar</Button>}
-      </div>
-      <div className="designerHint"><strong>Cómo marcar el campo:</strong><br/>Primero navegá y scrolleá el documento. Cuando estés en el lugar correcto, tocá <strong>Colocar recuadro</strong> y arrastrá sobre la firma. La app aplica un tamaño mínimo para que entren firma, DNI, nombre y fecha.</div>
+    <div className="designerToolbar">
+      <Field label="Quién completa"><select value={activeEmail} onChange={e=>setActiveEmail(e.target.value)}>{signerEmails.map(e=><option value={e} key={e}>{e===SLOT?'Cada destinatario':e}</option>)}</select></Field>
+      <Field label="Campo"><select value={kind} onChange={e=>setKind(e.target.value)}>
+        <option value="signature">Firma</option><option value="dni">DNI confirmado</option>
+        <option value="address">Domicilio</option><option value="text">Texto personalizado</option>
+      </select></Field>
+      {kind==='text' && <Field label="Nombre del dato"><input maxLength={48} value={label} onChange={e=>setLabel(e.target.value)} placeholder="Ej. Localidad"/></Field>}
+      <Button type="button" disabled={kind==='text'&&!label.trim()} variant={placing?'primary':'ghost'} onClick={()=>{setPlacing(!placing);setMessage('');setDraft(null);drawingRef.current=null}}>
+        <PenLine size={16}/>{placing?'Cancelar':'Colocar campo'}</Button>
     </div>
+    <p className="muted">{placing?'Arrastrá sobre la página para marcar la zona.':'Marcá una o varias firmas por persona. Los datos son obligatorios. El DNI se completa una vez y se repite donde lo marques.'}</p>
+    {message && <p role="alert">{message}</p>}
     <DocumentSurface
       url={fileUrl}
       fileName={fileName}
       contentType={contentType}
       fields={fields || []}
-      activeFieldId={`field_${emailKey(activeEmail)}`}
+      activeFieldId={fields.at(-1)?.id}
       designer
       placing={placing}
       draft={draft}
       onPagePointerDown={start}
       onPagePointerMove={move}
       onPagePointerUp={end}
-      onPagePointerCancel={end}
+      onPagePointerCancel={()=>{drawingRef.current=null;setDraft(null)}}
     />
     <div className="fieldStatus">
-      {signerEmails.map((email) => {
-        const field = (fields || []).find((f) => normalizeEmail(f.signerEmail) === normalizeEmail(email));
-        return <div className="fieldStatusItem" key={email}><span>{email}</span>{field ? <Badge tone="good">Campo marcado</Badge> : <Badge tone="warn">Falta campo</Badge>}{field && <Button variant="ghost" type="button" onClick={() => remove(email)}>Borrar</Button>}</div>;
-      })}
+      {signerEmails.map(email => <div className="stack" key={email}>
+        <strong>{email===SLOT?'Destinatario':email}</strong>
+        {!fields.some(f=>f.signerEmail===email&&isStamp(f)) && <Badge tone="warn">Falta firma</Badge>}
+        {sortedSignatureFields(fields.filter(f=>f.signerEmail===email)).map(f=>
+          <div className="fieldStatusItem" key={f.id}>
+            <Button type="button" variant="ghost" onClick={()=>scrollToSignatureField(f.id)}>Pág. {f.page} · {isStamp(f)?'Firma':f.label}</Button>
+            <Button type="button" variant="ghost" onClick={()=>onChange(fields.filter(other=>other.id!==f.id))}>Quitar</Button>
+          </div>)}
+      </div>)}
     </div>
   </div>;
 }
@@ -1746,8 +1496,8 @@ function normalizeDraftBox(box) {
   const sy = Number.isFinite(box.sy) ? box.sy : box.y;
   const toRight = box.x >= sx;
   const toDown = box.y >= sy;
-  const w = Math.max(Number(box.w || 0), MIN_SIGNATURE_FIELD_W);
-  const h = Math.max(Number(box.h || 0), MIN_SIGNATURE_FIELD_H);
+  const w = Math.max(Number(box.w || 0), isStamp(box) ? MIN_SIGNATURE_FIELD_W : .08);
+  const h = Math.max(Number(box.h || 0), isStamp(box) ? MIN_SIGNATURE_FIELD_H : .016);
   let x = toRight ? sx : sx - w;
   let y = toDown ? sy : sy - h;
   x = Math.max(0, Math.min(1 - w, x));
@@ -1770,7 +1520,7 @@ function DocumentSurface({ url, fileName, contentType, fields = [], activeFieldI
   const isImage = (contentType || '').startsWith('image/') || /\.(png|jpe?g|webp|gif)$/i.test(fileName || '');
   const isPdf = (contentType || '').includes('pdf') || /\.pdf$/i.test(fileName || '');
   const className = `docPreview ${designer ? 'designer' : 'readonly'} ${placing ? 'placing' : 'navigating'}`;
-  const navigationFields = designer ? [] : sortedSignatureFields(fields);
+  const navigationFields = designer ? [] : sortedSignatureFields(fields.filter(f=>isStamp(f)&&!f.reviewed));
   if (isPdf) return <PdfDocumentSurface className={className} url={url} fileName={fileName} fields={fields} navigationFields={navigationFields} activeFieldId={activeFieldId} onSelectField={onSelectField} signatures={signatures} designer={designer} placing={placing} draft={draft} onPagePointerDown={onPagePointerDown} onPagePointerMove={onPagePointerMove} onPagePointerUp={onPagePointerUp} onPagePointerCancel={onPagePointerCancel}/>;
   if (isImage) return <ImageDocumentSurface className={className} url={url} fileName={fileName} fields={fields} navigationFields={navigationFields} activeFieldId={activeFieldId} onSelectField={onSelectField} signatures={signatures} designer={designer} placing={placing} draft={draft} onPagePointerDown={onPagePointerDown} onPagePointerMove={onPagePointerMove} onPagePointerUp={onPagePointerUp} onPagePointerCancel={onPagePointerCancel}/>;
   return <div className={className}><div className="previewFallback"><strong>{fileName}</strong><p>La vista previa completa depende del navegador. Para marcar campos visuales con precisión conviene subir PDF o imagen.</p></div></div>;
@@ -1808,13 +1558,13 @@ function SignatureFieldNavigator({ fields = [], activeFieldId }) {
     };
   }, [target?.id]);
   if (!ordered.length) return null;
-  const label = ordered.length > 1 ? `Ir al recuadro ${nextIndex + 1} de ${ordered.length}` : 'Ir al recuadro de firma';
+  const label = 'Ir a firma pendiente · pág. '+target?.page;
   function jump() {
     scrollToSignatureField(target.id);
     setTargetIndex((nextIndex + 1) % ordered.length);
   }
   return <div className="signatureFieldNavigator">
-    <button type="button" onClick={jump}><span className="navArrow">{direction}</span><strong>{label}</strong><small>Buscá “Presionar para la firma” dentro del documento</small></button>
+    <button type="button" onClick={jump}><span className="navArrow">{direction}</span><strong>{label}</strong><small>{ordered.length===1?'Última firma':ordered.length+' pendientes'}</small></button>
   </div>;
 }
 
@@ -1843,6 +1593,8 @@ async function loadPdfJs() {
 function PdfDocumentSurface({ className, url, fileName, fields, navigationFields = [], activeFieldId, onSelectField, signatures, designer, placing, draft, onPagePointerDown, onPagePointerMove, onPagePointerUp, onPagePointerCancel }) {
   const [pdf, setPdf] = useState(null);
   const [pageCount, setPageCount] = useState(0);
+  const [zoom,setZoom]=useState(1);
+  const list=useRef(null);
   const [error, setError] = useState('');
 
   useEffect(() => {
@@ -1870,9 +1622,13 @@ function PdfDocumentSurface({ className, url, fileName, fields, navigationFields
     <SignatureFieldNavigator fields={navigationFields} activeFieldId={activeFieldId}/>
     <div className="pdfScrollMeta">
       <span><strong>{pageCount}</strong> {pageCount === 1 ? 'página' : 'páginas'}</span>
-      <span>Desplazá dentro del documento para recorrerlo</span>
+      <label>Ir a página <select aria-label="Ir a página" value="" onChange={e=>list.current?.children[Number(e.target.value)-1]?.scrollIntoView({block:'start'})}>
+        <option disabled value="">…</option>{Array.from({length:pageCount},(_,i)=><option key={i} value={i+1}>{i+1}</option>)}
+      </select></label>
+      <div className="pdfZoom"><button type="button" aria-label="Alejar" disabled={zoom<=1} onClick={()=>setZoom(zoom-.25)}>−</button>
+        {zoom*100}%<button type="button" aria-label="Acercar" disabled={zoom>=2} onClick={()=>setZoom(zoom+.25)}>+</button></div>
     </div>
-    <div className="pdfPageList" role="region" tabIndex="0" aria-label={`Documento PDF de ${pageCount} ${pageCount === 1 ? 'página' : 'páginas'}`}>
+    <div ref={list} className="pdfPageList" style={{'--zoom':zoom}} role="region" tabIndex="0" aria-label={`Documento PDF de ${pageCount} ${pageCount === 1 ? 'página' : 'páginas'}`}>
       {Array.from({ length: pageCount }, (_, i) => {
         const pageNumber = i + 1;
         return <PdfPageCanvas key={pageNumber} pdf={pdf} pageNumber={pageNumber}>
@@ -1922,12 +1678,13 @@ function PdfPageCanvas({ pdf, pageNumber, children }) {
       const horizontalPadding = parseFloat(containerStyle.paddingLeft || '0') + parseFloat(containerStyle.paddingRight || '0');
       const fallbackWidth = Math.min(920, Math.max(240, scrollContainer.clientWidth - horizontalPadding));
       const pageWidth = targetWidth > 0 ? targetWidth : fallbackWidth;
-      const nextHeight = Math.max(280, Math.round(pageWidth * pageAspect));
+      const nextHeight = Math.max(1, Math.round(pageWidth * pageAspect));
       setDisplayHeight((current) => Math.abs(current - nextHeight) > 1 ? nextHeight : current);
     };
     updateHeight();
     const resizeObserver = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(updateHeight) : null;
     resizeObserver?.observe(scrollContainer);
+    resizeObserver?.observe(target);
     window.addEventListener('resize', updateHeight);
     return () => {
       resizeObserver?.disconnect();
@@ -2003,7 +1760,7 @@ function PdfPageCanvas({ pdf, pageNumber, children }) {
     <canvas ref={canvasRef} className={`pdfCanvas ${rendering ? 'loading' : ''}`}/>
     {rendering && <div className="pageLoading" aria-hidden="true"><span/></div>}
     {renderError && <div className="pageRenderError"><strong>No pudimos mostrar esta página.</strong><small>{renderError}</small></div>}
-    {children}
+    <div inert={rendering || !!renderError}>{children}</div>
   </div>;
 }
 
@@ -2021,9 +1778,9 @@ function SignaturePageOverlay({ pageNumber, fields, activeFieldId, onSelectField
   >
     {pageFields.map((f) => designer
       ? <div key={f.id} data-signature-field-id={f.id} className={`signatureRect ${f.id === activeFieldId ? 'active' : ''}`} style={rectStyle(f)}><span className="fieldLabel">{f.label || f.signerEmail}</span></div>
-      : <button type="button" key={f.id} data-signature-field-id={f.id} className={`signatureRect ${f.id === activeFieldId ? 'active' : ''}`} style={rectStyle(f)} onClick={(e) => { e.preventDefault(); onSelectField?.(f.id); }}>
-        <span className="signatureHintChip">Presionar para la firma <span aria-hidden="true">↘</span></span>
-        <span className="fieldLabel">{f.label || f.signerEmail}</span>
+      : <button type="button" key={f.id} data-signature-field-id={f.id} className={`signatureRect ${f.reviewed ? 'active' : ''} ${isStamp(f)?'':'dataRect'}`} style={rectStyle(f)} onClick={(e) => { e.preventDefault(); onSelectField?.(f.id); }}>
+        {isStamp(f) ? <span className="signatureHintChip">{f.reviewed?'✓ Revisada':'Tocá para revisar'}</span>
+          : <span className="dataValue" title={f.value||f.label}>{f.value||f.label}</span>}
       </button>
     )}
     {pageSignatures.map((sig) => <div key={sig.field.id} className="signatureVisual" style={signatureVisualRectStyle(sig.field)}>{sig.type === 'drawn' ? <img src={sig.image} alt="Firma"/> : <span>{sig.typedName}</span>}</div>)}
@@ -2132,7 +1889,7 @@ function SignaturePad({ onChange }) {
     onChange('');
   }
 
-  return <div className="padWrap" onContextMenu={(e) => e.preventDefault()} onSelectStart={(e) => e.preventDefault()}>
+  return <div className="padWrap" onContextMenu={(e) => e.preventDefault()}>
     <canvas
       ref={canvasRef}
       className="signaturePad"

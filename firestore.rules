@@ -61,7 +61,7 @@ service cloud.firestore {
     // function alone writes signed status, timestamps and signature evidence.
     function validRequestAssignment(data) {
       let source = getAfter(/databases/$(database)/documents/projects/$(data.projectId)/documents/$(data.docId)).data;
-      return source != null
+      return source != null && !source.get('isTemplate', false) && !source.keys().hasAny(['templateId'])
         && !source.get('portalManaged', false) && !source.get('signatureLocked', false)
         && source.signerEmails is list && data.signerEmail in source.signerEmails
         && data.signatureFields is list && data.signatureFields.size() <= 100
@@ -118,10 +118,10 @@ service cloud.firestore {
       }
 
       match /documents/{docId} {
-        allow create: if isProjectUser(projectId)
+        allow create: if isProjectUser(projectId) && !docId.matches('copy_[a-f0-9]{64}')
           && request.resource.data.signerEmails is list && !request.resource.data.get('portalManaged', false);
 
-        allow update, delete: if isProjectUser(projectId) && !resource.data.get('portalManaged', false) && !resource.data.get('signatureLocked', false);
+        allow update, delete: if isProjectUser(projectId) && !docId.matches('copy_[a-f0-9]{64}') && !resource.data.get('portalManaged', false) && !resource.data.get('signatureLocked', false);
         allow get, list: if isProjectUser(projectId) || isDocumentSigner();
 
         match /signatures/{uid} {
@@ -194,6 +194,7 @@ service cloud.firestore {
         && isProjectUser(resource.data.projectId)
         && !resource.data.get('portalManaged', false)
         && resource.data.get('status', '') in ['', 'pending']
+        && !resource.data.docId.matches('copy_[a-f0-9]{64}')
         && !get(/databases/$(database)/documents/projects/$(resource.data.projectId)/documents/$(resource.data.docId)).data.get('signatureLocked', false);
 
       allow get: if isSignatureRequestSigner()
